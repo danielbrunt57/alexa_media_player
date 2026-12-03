@@ -115,16 +115,16 @@ def test_first_unchanged_and_rejected_pushes(
     worker = runtime.worker
     hint = Mock()
     monkeypatch.setattr(worker, "hint", hint)
-    observe = getattr(worker, f"observe_{kind}")
-    observe(observe, SONOS, payload, NOW)
+    observer = getattr(worker, f"observe_{kind}")
+    observe(observer, SONOS, payload, NOW)
     assert hint.call_count == 1
-    observe(observe, SONOS, payload, NOW + 1)
+    observe(observer, SONOS, payload, NOW + 1)
     assert hint.call_count == 2
-    observe(observe, SONOS, changed, NOW + 2)
+    observe(observer, SONOS, changed, NOW + 2)
     assert hint.call_count == 2
-    observe(observe, SONOS, changed, NOW + 3)
+    observe(observer, SONOS, changed, NOW + 3)
     assert hint.call_count == 3
-    observe(observe, ECHO, changed, NOW + 4)
+    observe(observer, ECHO, changed, NOW + 4)
     assert hint.call_count == 4
 
 
@@ -322,13 +322,16 @@ async def test_false_hint_is_exhausted_and_next_burst_has_its_own_window(runtime
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("during", ["request", "publication", "retry", "pacing"])
-async def test_new_hints_survive_inflight_worker(runtime, monkeypatch, during):
+@pytest.mark.parametrize("next_serial", [ECHO, SONOS])
+async def test_new_hints_survive_inflight_worker(
+    runtime, monkeypatch, during, next_serial
+):
     """A later arrival is consumed by a subsequent probe without a lost wakeup."""
     worker = runtime.worker
     history = runtime.history
     next_hint = NOW + 1_000
     first = record(SONOS, NOW, "first")
-    second = record(ECHO, next_hint, "second")
+    second = record(next_serial, next_hint, "second")
     publish = worker.publish.side_effect
     paused = asyncio.Event()
     release = asyncio.Event()
@@ -352,7 +355,7 @@ async def test_new_hints_survive_inflight_worker(runtime, monkeypatch, during):
             await release.wait()
         result = await publish(records)
         if during == "pacing" and worker.publish.await_count == 1:
-            queue(worker, ECHO, next_hint)
+            queue(worker, next_serial, next_hint)
         return result
 
     async def sleep(delay):
@@ -375,17 +378,18 @@ async def test_new_hints_survive_inflight_worker(runtime, monkeypatch, during):
     task = worker.task
     try:
         await asyncio.wait_for(paused.wait(), 2)
-        queue(worker, ECHO, next_hint + 100)
-        queue(worker, ECHO, next_hint)
+        queue(worker, next_serial, next_hint + 100)
+        queue(worker, next_serial, next_hint)
         assert worker.task is task
     finally:
         release.set()
         await task
     assert history.await_count == (3 if during == "retry" else 2)
-    assert history.await_args.kwargs["start_time"] == next_hint - 60_000
+    first_receipt = next_hint if during == "pacing" else next_hint + 100
+    assert history.await_args.kwargs["start_time"] == first_receipt - 60_000
     assert [item["summary"] for item in voice(runtime)] == ["first", "second"]
-    assert [item["serial"] for item in voice(runtime)] == [SONOS, ECHO]
-    assert runtime.account["last_called"]["serialNumber"] == ECHO
+    assert [item["serial"] for item in voice(runtime)] == [SONOS, next_serial]
+    assert runtime.account["last_called"]["serialNumber"] == next_serial
 
 
 @pytest.mark.asyncio
