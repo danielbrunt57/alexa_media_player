@@ -10,7 +10,7 @@ https://community.home-assistant.io/t/echo-devices-alexa-as-media-player-testers
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Iterable
+from collections.abc import Collection, Iterable
 from datetime import datetime, timedelta, timezone
 import json
 import logging
@@ -764,6 +764,7 @@ def retain_entity_samples(
     poll_sequence: int,
     now: float,
     ttl: timedelta | None,
+    graphql_light_ids: Collection[str] = (),
 ) -> tuple[AlexaEntityData, dict[tuple[str, SampleKey], SampleObservation]]:
     """Merge retained and current samples, expiring stale retention when asked.
 
@@ -810,6 +811,36 @@ def retain_entity_samples(
             retained[key] = state
             observed[(entity_id, key)] = seen_now
 
+        if entity_id in graphql_light_ids:
+            # A retained sample from the previous mode must not win mode selection.
+            color = ("Alexa.ColorController", "color", None)
+            temperature = (
+                "Alexa.ColorTemperatureController",
+                "colorTemperatureInKelvin",
+                None,
+            )
+            color_key = color if color in retained else _sample_rival(retained, color)
+            temp_key = (
+                temperature
+                if temperature in retained
+                else _sample_rival(retained, temperature)
+            )
+            if color_key is not None and temp_key is not None:
+                color_seen = observed[(entity_id, color_key)]
+                temp_seen = observed[(entity_id, temp_key)]
+                color_state, temp_state = retained[color_key], retained[temp_key]
+                color_time, temp_time = _sample_time(color_state), _sample_time(
+                    temp_state
+                )
+                if color_seen != temp_seen or (
+                    color_time and temp_time and color_time != temp_time
+                ):
+                    winner = _newest_sample(
+                        color_state, color_seen, temp_state, temp_seen
+                    )
+                    stale = temp_key if winner is color_state else color_key
+                    del retained[stale]
+                    del observed[(entity_id, stale)]
         if retained:
             merged[entity_id] = list(retained.values())
     return merged, observed
@@ -847,15 +878,19 @@ async def _get_legacy_entity_data(
 
 
 def sensor_polling_endpoints(
-    rows: list[dict[str, Any]], alexa_entities: dict
+    rows: list[dict[str, Any]],
+    alexa_entities: dict,
+    *,
+    include_controls: bool = False,
 ) -> list[dict[str, Any]]:
-    """Keep explicit mappings for temperature and air-quality-only entities."""
+    """Keep explicit mappings for entities supported by GraphQL polling."""
+    kinds = {"temperature", "air_quality", "aiaqm"}
+    if include_controls:
+        kinds.update(("light", "smart_switch"))
     sensor_ids = set()
     other_ids = set()
     for kind, entities in alexa_entities.items():
-        ids = (
-            sensor_ids if kind in {"temperature", "air_quality", "aiaqm"} else other_ids
-        )
+        ids = sensor_ids if kind in kinds else other_ids
         ids.update(entity.get("id") for entity in entities)
     sensor_ids.difference_update(other_ids)
     return [
@@ -950,13 +985,16 @@ def parse_power_from_coordinator(
     coordinator: DataUpdateCoordinator, entity_id: str, since: datetime | None
 ) -> str | None:
     """Get the power state of the entity."""
-    return parse_value_from_coordinator(
+    power = parse_value_from_coordinator(
         coordinator,
         entity_id,
         "Alexa.PowerController",
         "powerState",
         since=since,
     )
+    if isinstance(power, bool):
+        return "ON" if power else "OFF"
+    return power
 
 
 def parse_guard_state_from_coordinator(
