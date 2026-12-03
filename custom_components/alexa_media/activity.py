@@ -144,7 +144,7 @@ class ActivityWorker:
         self.login = login
         self.publish = publish
         self.pending: dict[tuple[str, str], int] = {}
-        self.watermarks: dict[str, int] = {}
+        self.watermarks: dict[str, int] = account.setdefault("activity_watermarks", {})
         self.email = hide_email(login.email)
         self.stopped = False
         self.task: asyncio.Task | None = None

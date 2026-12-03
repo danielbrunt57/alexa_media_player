@@ -729,3 +729,19 @@ async def test_initial_watermark_is_strict_at_30_seconds(runtime):
     ]
     await worker.task
     assert [event["summary"] for event in voice(runtime)] == ["after watermark"]
+
+
+async def test_replaced_worker_keeps_account_watermarks(runtime):
+    first = record(ECHO, NOW, "first")
+    runtime.history.return_value = [first]
+    queue(runtime.worker, ECHO, NOW)
+    await runtime.worker.task
+
+    runtime.worker.stop()
+    replacement = ActivityWorker(
+        runtime.hass, runtime.account, runtime.login, runtime.worker.publish
+    )
+    runtime.history.side_effect = [[first], [first, record(ECHO, NOW + 2, "next")]]
+    queue(replacement, ECHO, NOW + 1)
+    await replacement.task
+    assert [event["summary"] for event in voice(runtime)] == ["first", "next"]
