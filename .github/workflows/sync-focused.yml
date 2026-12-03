@@ -1,0 +1,30 @@
+name: Focused post-publication activity tests
+on:
+  push:
+    branches: [validation/nr-serial-ci]
+    paths: [.github/workflows/sync-focused.yml]
+jobs:
+  focused:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: last-called
+            ref: 49c11cf444c9c22c8582be733db87a1eaff1fc24
+            files: tests/test_voice_command_records.py tests/test_last_called_transition.py tests/test_quality_scale.py tests/test_update_data_timeout.py
+          - name: graphql
+            ref: ce1b9ae7c97bedc22ff4646bc63b76c62d86ec96
+            files: tests/test_graphql_smart_home_control.py tests/test_update_data_timeout.py tests/test_alexa_entity.py
+          - name: combined
+            ref: ef8ef9a4acaa1f880a2342503f1df6d82fbe8bda
+            files: tests/test_voice_command_records.py tests/test_last_called_transition.py tests/test_graphql_smart_home_control.py tests/test_quality_scale.py tests/test_update_data_timeout.py tests/test_alexa_entity.py
+    name: Focused (${{ matrix.name }})
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ matrix.ref }}
+      - uses: ./.github/workflows/poetry-composite-action
+      - run: bash tests/setup.sh
+      - run: poetry install
+      - run: poetry run pytest -q --timeout=9 -p no:sugar ${{ matrix.files }}
