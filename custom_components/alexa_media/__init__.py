@@ -2038,11 +2038,10 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
 
                 elif command == "PUSH_VOLUME_CHANGE":
                     try:
-                        ts = resource.get("timeStamp")
-                        ts_ms = int(ts) if ts else None
-
-                        if serial and isinstance(json_payload, dict):
-                            activity.observe_volume(serial, json_payload, ts_ms)
+                        if serial in existing_serials and isinstance(
+                            json_payload, dict
+                        ):
+                            activity.observe_volume(serial, json_payload)
 
                     except Exception:
                         _LOGGER.exception(
@@ -2079,11 +2078,10 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                 elif command == "PUSH_EQUALIZER_STATE_CHANGE":
                     # Player equalizer update
                     try:
-                        ts = resource.get("timeStamp")
-                        ts_ms = int(ts) if ts else None
-
-                        if serial and isinstance(json_payload, dict):
-                            activity.observe_equalizer(serial, json_payload, ts_ms)
+                        if serial in existing_serials and isinstance(
+                            json_payload, dict
+                        ):
+                            activity.observe_equalizer(serial, json_payload)
 
                     except Exception:
                         _LOGGER.exception(
@@ -2400,13 +2398,8 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
     # Initialize the per-account probe worker exactly once here (not per push message).
     activity_account = hass.data[DATA_ALEXAMEDIA]["accounts"][email]
 
-    async def process_activity(records, start):
-        serials = set(_existing_serials(hass, login_obj)) | _entity_backed_serials(
-            activity_account
-        )
-        winner = await publish_activity(
-            hass, activity_account, login_obj, records, start, serials
-        )
+    async def process_activity(records):
+        winner = await publish_activity(hass, activity_account, login_obj, records)
         if winner and is_dnd_voice_toggle(winner):
             await update_dnd_state(login_obj)
         return bool(winner)

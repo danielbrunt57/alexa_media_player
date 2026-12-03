@@ -29,6 +29,26 @@ from .helpers import report_relogin_required
 _LOGGER = logging.getLogger(__name__)
 _HISTORY_REQUEST_TIMEOUT = 10.0
 _MISSING = object()
+# Timestamp bounds used by alexa-remote2 8.1.1.
+_HINT_TOLERANCE_MS = 10_000
+_INITIAL_WATERMARK_MS = 30_000
+
+
+def valid_summary(summary: object) -> bool:
+    """Return True if summary looks like a real spoken utterance."""
+    if not isinstance(summary, str):
+        return False
+    summary = summary.strip()
+    return bool(summary) and any(ch.isalnum() for ch in summary)
+
+
+def timestamp_ms(value):
+    """Normalize Alexa timestamps for comparison and publication."""
+    try:
+        ts = int(value or 0)
+    except (ValueError, TypeError, OverflowError):
+        return 0
+    return ts * 1000 if 0 < ts < 10_000_000_000 else ts
 
 
 def _same_push_settings(previous: tuple, current: tuple) -> bool:
@@ -123,9 +143,8 @@ class ActivityWorker:
         self.account = account
         self.login = login
         self.publish = publish
-        self.pending: int | None = None
-        self.newest = 0
-        self.hint_count = 0
+        self.pending: dict[tuple[str, str], int] = {}
+        self.watermarks: dict[str, int] = {}
         self.email = hide_email(login.email)
         self.stopped = False
         self.task: asyncio.Task | None = None
@@ -140,7 +159,7 @@ class ActivityWorker:
         if self.task is not None:
             self.task.cancel()
 
-    def observe_volume(self, serial: str, payload: dict, timestamp: int | None) -> None:
+    def observe_volume(self, serial: str, payload: dict) -> None:
         """Recognize first or unchanged volume state, or a nearby equalizer push."""
         now = int(time.monotonic() * 1000)
         settings = (
@@ -150,18 +169,18 @@ class ActivityWorker:
         previous = self.volumes.get(serial)
         equalizer = self.equalizers.get(serial)
         if previous is None:
-            self.hint(timestamp, "first volume")
+            self.hint(serial, payload.get("destinationUserId"), "first volume")
         elif _same_push_settings(previous[0], settings):
-            self.hint(timestamp, "repeated volume")
+            self.hint(serial, payload.get("destinationUserId"), "repeated volume")
         elif equalizer and now - equalizer[1] < LAST_CALLED_COALESCE_WINDOW_MS:
-            self.hint(timestamp, "volume after equalizer")
+            self.hint(
+                serial, payload.get("destinationUserId"), "volume after equalizer"
+            )
         else:
             _LOGGER.debug("%s: Activity hint rejected: isolated volume", self.email)
         self.volumes[serial] = (settings, now)
 
-    def observe_equalizer(
-        self, serial: str, payload: dict, timestamp: int | None
-    ) -> None:
+    def observe_equalizer(self, serial: str, payload: dict) -> None:
         """Recognize first or unchanged equalizer state, or a nearby volume push."""
         now = int(time.monotonic() * 1000)
         settings = tuple(
@@ -170,54 +189,102 @@ class ActivityWorker:
         previous = self.equalizers.get(serial)
         volume = self.volumes.get(serial)
         if previous is None:
-            self.hint(timestamp, "first equalizer")
+            self.hint(serial, payload.get("destinationUserId"), "first equalizer")
         elif _same_push_settings(previous[0], settings):
-            self.hint(timestamp, "repeated equalizer")
+            self.hint(serial, payload.get("destinationUserId"), "repeated equalizer")
         elif volume and now - volume[1] < LAST_CALLED_COALESCE_WINDOW_MS:
-            self.hint(timestamp, "equalizer after volume")
+            self.hint(
+                serial, payload.get("destinationUserId"), "equalizer after volume"
+            )
         else:
             _LOGGER.debug("%s: Activity hint rejected: isolated equalizer", self.email)
         self.equalizers[serial] = (settings, now)
 
-    def hint(self, timestamp: int | None, reason: str = "explicit") -> None:
-        """Schedule a probe for the earliest pending hint in this burst."""
+    def hint(self, serial: str, customer: str | None, reason: str) -> None:
+        """Queue a device/profile entry using local push receipt time."""
         if self.stopped or self.account.get("last_called_unloading"):
             _LOGGER.debug("%s: Activity hint rejected: worker stopping", self.email)
             return
-        timestamp = timestamp or int(time.time() * 1000)
-        self.pending = (
-            timestamp if self.pending is None else min(self.pending, timestamp)
-        )
-        self.newest = max(self.newest, timestamp)
-        self.hint_count += 1
+        if not isinstance(customer, str) or not customer:
+            _LOGGER.debug("%s: Activity hint rejected: missing profile", self.email)
+            return
+        self.pending.setdefault((serial, customer), int(time.time() * 1000))
         _LOGGER.debug(
             "%s: Activity hint accepted (%s): pending=%d oldest_ms=%d newest_ms=%d",
             self.email,
             reason,
-            self.hint_count,
-            self.pending,
-            self.newest,
+            len(self.pending),
+            min(self.pending.values()),
+            max(self.pending.values()),
         )
         if self.task is None or self.task.done():
-            _LOGGER.debug("%s: Scheduling activity worker", self.email)
             self.task = self.hass.async_create_background_task(
                 self.run(), f"alexa_media.activity.{self.email}"
             )
+
+    def match(self, records, unresolved):
+        """Select eligible records and retire only the entries they match."""
+        matched = []
+        keys = set()
+        cold_floor = int(time.time() * 1000) - _INITIAL_WATERMARK_MS
+        for record in sorted(
+            (item for item in records if isinstance(item, dict)),
+            key=lambda item: timestamp_ms(item.get("creationTimestamp")),
+        ):
+            serial = record.get("deviceSerialNumber")
+            customer = record.get("customerId")
+            if not isinstance(serial, str) or not isinstance(customer, str):
+                continue
+            hint_at = unresolved.get((serial, customer))
+            if hint_at is None:
+                continue
+            ts = timestamp_ms(record.get("creationTimestamp"))
+            if ts < hint_at - _HINT_TOLERANCE_MS or ts <= self.watermarks.get(
+                serial, cold_floor
+            ):
+                continue
+            description = record.get("description")
+            summary = (
+                description.get("summary") if isinstance(description, dict) else None
+            )
+            if (
+                not valid_summary(summary)
+                or not AlexaAPI._is_usable_history_activity(record)
+                or record.get("utteranceType") in ("ASR_TIMEOUT", "WAKE_WORD_ONLY")
+            ):
+                continue
+            self.watermarks[serial] = ts
+            keys.add((serial, customer))
+            matched.append(
+                {
+                    "serial": serial,
+                    "timestamp": ts,
+                    "summary": summary.strip(),
+                    "response": str(record.get("alexaResponse") or "").strip() or None,
+                }
+            )
+        for key in keys:
+            del unresolved[key]
+        _LOGGER.debug(
+            "%s: Activity match: records=%d eligible=%d retired=%d unresolved=%d",
+            self.email,
+            len(records),
+            len(matched),
+            len(keys),
+            len(unresolved),
+        )
+        return matched
 
     async def run(self) -> None:
         """Drain snapshots without consuming hints received during an attempt."""
         _LOGGER.debug("%s: Activity worker started", self.email)
         try:
-            while self.pending is not None:
+            while self.pending:
                 await asyncio.sleep(LAST_CALLED_DEBOUNCE_S)
                 await asyncio.sleep(max(0, self.next_probe - time.monotonic()))
-                earliest, self.pending = self.pending, None
-                count, self.hint_count = self.hint_count, 0
-                self.newest = 0
+                unresolved, self.pending = self.pending, {}
                 try:
-                    outcome = await self.probe(
-                        max(0, earliest - LAST_CALLED_LOOKBACK_MS)
-                    )
+                    outcome = await self.probe(unresolved)
                 except Exception as error:
                     _LOGGER.debug(
                         "%s: Unexpected activity probe error (%s)",
@@ -226,11 +293,12 @@ class ActivityWorker:
                     )
                     outcome = "exception"
                 _LOGGER.debug(
-                    "%s: Activity retired %d hints (%s), preserved %d pending",
+                    "%s: Activity burst finished (%s): retired %d unresolved, "
+                    "preserved %d pending",
                     self.email,
-                    count,
                     outcome,
-                    self.hint_count,
+                    len(unresolved),
+                    len(self.pending),
                 )
             _LOGGER.debug("%s: Activity worker idle", self.email)
         except asyncio.CancelledError:
@@ -239,9 +307,10 @@ class ActivityWorker:
         finally:
             _LOGGER.debug("%s: Activity worker stopped", self.email)
 
-    async def probe(self, start: int) -> str:
+    async def probe(self, unresolved: dict[tuple[str, str], int]) -> str:
         """Retry a burst within a fixed budget, including throttled attempts."""
         for attempt in range(LAST_CALLED_RETRY_LIMIT + 1):
+            start = max(0, min(unresolved.values()) - LAST_CALLED_LOOKBACK_MS)
             if attempt:
                 await asyncio.sleep(LAST_CALLED_RETRY_DELAY_S)
             while True:
@@ -290,7 +359,11 @@ class ActivityWorker:
                 self.email,
                 len(records) if isinstance(records, list) else "unavailable",
             )
-            if isinstance(records, list) and await self.publish(records, start):
+            if isinstance(records, list) and (
+                matched := self.match(records, unresolved)
+            ):
+                await self.publish(matched)
                 self.next_probe = time.monotonic() + LAST_CALLED_SUCCESS_PACE_S
-                return "published"
+                if not unresolved:
+                    return "published"
         return "retry budget exhausted"

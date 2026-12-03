@@ -2,27 +2,18 @@
 
 import asyncio
 import logging
-import time
 
 from alexapy import AlexaAPI, AlexapyConnectionError, AlexapyLoginError, hide_email
 from alexapy.errors import AlexapyTooManyRequestsError
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.dispatcher import async_dispatcher_send
 
-from .activity import history_request
-from .const import DATA_ALEXAMEDIA, DOMAIN, LAST_CALLED_LOOKBACK_MS
+from .activity import history_request, timestamp_ms, valid_summary
+from .const import DATA_ALEXAMEDIA, DOMAIN
 from .helpers import is_http2_enabled, last_called_player
 from .notify import async_refresh_notify_targets
 
 _LOGGER = logging.getLogger(__name__)
-
-
-def valid_summary(summary: object) -> bool:
-    """Return True if summary looks like a real spoken utterance."""
-    if not isinstance(summary, str):
-        return False
-    summary = summary.strip()
-    return bool(summary) and any(ch.isalnum() for ch in summary)
 
 
 def is_dnd_voice_toggle(last_called: dict) -> bool:
@@ -161,91 +152,20 @@ async def refresh_last_called(hass, login_obj, email, last_called=None, force=Fa
         last_called.get("summary")
     ):
         return
-    if not force:
-        ts = timestamp_ms(last_called.get("timestamp"))
-        account["activity_floor"] = max(account.get("activity_floor", 0), ts)
     await publish_last_called(
         hass, email, last_called, force, account=account, login_obj=login_obj
     )
 
 
-def timestamp_ms(value):
-    """Normalize Alexa timestamps for comparison and publication."""
-    try:
-        ts = int(value or 0)
-    except (ValueError, TypeError, OverflowError):
-        return 0
-    return ts * 1000 if 0 < ts < 10_000_000_000 else ts
-
-
-async def publish_activity(hass, account, login, records, start, serials):
-    """Emit each eligible command once and update Last Called from the newest."""
+async def publish_activity(hass, account, login, found):
+    """Publish matched commands and consider the newest for Last Called."""
     if account.get("last_called_unloading") or account.get("login_obj") is not login:
-        return False
+        return None
     players = tuple(
         player
         for player in account.get("entities", {}).get("media_player", {}).values()
         if player is not None
     )
-    seen = account.setdefault("activity_seen", set())
-    # Keep dedupe keys across overlapping and out-of-order windows.
-    cutoff = int(time.time() * 1000) - 2 * LAST_CALLED_LOOKBACK_MS
-    expired = {key for key in seen if key[1] < min(start, cutoff)}
-    seen.difference_update(expired)
-    if expired:
-        account["activity_floor"] = max(
-            account.get("activity_floor", 0), max(ts for _, ts in expired)
-        )
-    floor = account.get("activity_floor", 0)
-    found = []
-    stale = duplicates = 0
-    for record in records:
-        if not isinstance(record, dict):
-            continue
-        serial = record.get("deviceSerialNumber")
-        description = record.get("description")
-        summary = description.get("summary") if isinstance(description, dict) else None
-        if (
-            not isinstance(serial, str)
-            or serial not in serials
-            or not valid_summary(summary)
-        ):
-            continue
-        # AlexaPy supplies transcript normalization and its baseline activity predicate.
-        # AMP also excludes timeout and wake-word-only records.
-        if not AlexaAPI._is_usable_history_activity(record) or record.get(
-            "utteranceType"
-        ) in ("ASR_TIMEOUT", "WAKE_WORD_ONLY"):
-            continue
-        ts = timestamp_ms(record.get("creationTimestamp"))
-        key = (serial, ts)
-        if ts < start or ts <= floor:
-            stale += 1
-            continue
-        if key in seen:
-            duplicates += 1
-            continue
-        seen.add(key)
-        found.append(
-            {
-                "serial": serial,
-                "timestamp": ts,
-                "summary": summary.strip(),
-                "response": str(record.get("alexaResponse") or "").strip() or None,
-            }
-        )
-
-    _LOGGER.debug(
-        "%s: Activity selection: normalized=%d eligible=%d stale=%d duplicates=%d",
-        hide_email(login.email),
-        len(records),
-        len(found),
-        stale,
-        duplicates,
-    )
-    if not found:
-        return False
-    found.sort(key=lambda record: record["timestamp"])
     for voice in found:
         player = last_called_player(players, voice["serial"])
         hass.bus.async_fire(
