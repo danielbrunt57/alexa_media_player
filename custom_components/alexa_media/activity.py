@@ -4,8 +4,10 @@ import asyncio
 from asyncio import timeout
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from hashlib import blake2s
 import logging
 import random
+from secrets import token_bytes
 import time
 
 from alexapy import AlexaAPI, AlexapyConnectionError, AlexapyLoginError, hide_email
@@ -27,6 +29,7 @@ from .const import (
 from .helpers import report_relogin_required
 
 _LOGGER = logging.getLogger(__name__)
+_VALIDATION = logging.getLogger(f"{__name__}.validation")
 _HISTORY_REQUEST_TIMEOUT = 10.0
 _MISSING = object()
 # Timestamp bounds used by alexa-remote2 8.1.1.
@@ -146,6 +149,7 @@ class ActivityWorker:
         self.pending: dict[tuple[str, str], int] = {}
         self.watermarks: dict[str, int] = account.setdefault("activity_watermarks", {})
         self.email = hide_email(login.email)
+        self._validation_key = token_bytes(32)
         self.stopped = False
         self.task: asyncio.Task | None = None
         self.next_probe = 0.0
@@ -200,11 +204,75 @@ class ActivityWorker:
             _LOGGER.debug("%s: Activity hint rejected: isolated equalizer", self.email)
         self.equalizers[serial] = (settings, now)
 
+    def _validation_labels(self, keys):
+        """Return unlinkable labels scoped to this worker, without logging IDs."""
+        return sorted(
+            blake2s(
+                repr(key).encode(), key=self._validation_key, digest_size=8
+            ).hexdigest()
+            for key in keys
+        )
+
+    def _validation_account_relation(self, customer):
+        account_id = getattr(self.login, "customer_id", None)
+        if not isinstance(customer, str) or not customer:
+            return "field-missing"
+        if not isinstance(account_id, str) or not account_id:
+            return "account-unknown"
+        return "equal" if customer == account_id else "different"
+
+    def _validation_page(self, records, unresolved):
+        for record in records:
+            if not isinstance(record, dict):
+                continue
+            description = record.get("description")
+            summary = (
+                description.get("summary") if isinstance(description, dict) else None
+            )
+            if (
+                not valid_summary(summary)
+                or not AlexaAPI._is_usable_history_activity(record)
+                or record.get("utteranceType") in ("ASR_TIMEOUT", "WAKE_WORD_ONLY")
+            ):
+                continue
+            serial = record.get("deviceSerialNumber")
+            customer = record.get("customerId")
+            present = isinstance(customer, str) and bool(customer)
+            same_device = [key for key in unresolved if key[0] == serial]
+            equal = [key for key in same_device if present and key[1] == customer]
+            different = [key for key in same_device if present and key[1] != customer]
+            other_equal = [
+                key
+                for key in unresolved
+                if present and key[0] != serial and key[1] == customer
+            ]
+            _VALIDATION.debug(
+                "RVH_PROFILE record customerId_present=%s vs_account=%s "
+                "same_device_equal=%s same_device_different=%s "
+                "same_device_candidates=%s other_device_equal=%s",
+                present,
+                self._validation_account_relation(customer),
+                self._validation_labels(equal),
+                self._validation_labels(different),
+                self._validation_labels(same_device),
+                self._validation_labels(other_equal),
+            )
+
     def hint(self, serial: str, customer: str | None, reason: str) -> None:
         """Queue a device/profile entry using local push receipt time."""
         if self.stopped or self.account.get("last_called_unloading"):
             _LOGGER.debug("%s: Activity hint rejected: worker stopping", self.email)
             return
+        if _VALIDATION.isEnabledFor(logging.DEBUG):
+            present = isinstance(customer, str) and bool(customer)
+            _VALIDATION.debug(
+                "RVH_PROFILE qualifying push reason=%s destinationUserId_present=%s "
+                "vs_account=%s keys=%s",
+                reason,
+                present,
+                self._validation_account_relation(customer),
+                self._validation_labels([(serial, customer)]) if present else [],
+            )
         if not isinstance(customer, str) or not customer:
             _LOGGER.debug("%s: Activity hint rejected: missing profile", self.email)
             return
@@ -224,6 +292,8 @@ class ActivityWorker:
 
     def match(self, records, unresolved):
         """Select eligible records and retire only the entries they match."""
+        if _VALIDATION.isEnabledFor(logging.DEBUG):
+            self._validation_page(records, unresolved)
         matched = []
         keys = set()
         cold_floor = int(time.time() * 1000) - _INITIAL_WATERMARK_MS
@@ -265,6 +335,12 @@ class ActivityWorker:
             )
         for key in keys:
             del unresolved[key]
+        if _VALIDATION.isEnabledFor(logging.DEBUG):
+            _VALIDATION.debug(
+                "RVH_PROFILE matched_and_retired=%s retained=%s",
+                self._validation_labels(keys),
+                self._validation_labels(unresolved),
+            )
         _LOGGER.debug(
             "%s: Activity match: records=%d eligible=%d retired=%d unresolved=%d",
             self.email,
@@ -292,6 +368,13 @@ class ActivityWorker:
                         type(error).__name__,
                     )
                     outcome = "exception"
+                if _VALIDATION.isEnabledFor(logging.DEBUG):
+                    _VALIDATION.debug(
+                        "RVH_PROFILE burst outcome=%s retired_unresolved=%s pending=%s",
+                        outcome,
+                        self._validation_labels(unresolved),
+                        self._validation_labels(self.pending),
+                    )
                 _LOGGER.debug(
                     "%s: Activity burst finished (%s): retired %d unresolved, "
                     "preserved %d pending",

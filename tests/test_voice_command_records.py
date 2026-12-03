@@ -745,3 +745,36 @@ async def test_replaced_worker_keeps_account_watermarks(runtime):
     queue(replacement, ECHO, NOW + 1)
     await replacement.task
     assert [event["summary"] for event in voice(runtime)] == ["first", "next"]
+
+
+async def test_validation_diagnostics_compare_profiles_without_exposing_them(
+    runtime, caplog
+):
+    caplog.set_level("DEBUG", logger=f"{activity.__name__}.validation")
+    runtime.login.customer_id = "private-account-owner"
+    private_serial = "private-device-serial"
+    profile = "private-push-profile"
+    wrong = "private-wrong-profile"
+    missing = record(private_serial, NOW, "private-transcript")
+    del missing["customerId"]
+    runtime.history.return_value = [
+        missing,
+        {**missing, "customerId": wrong},
+        {**missing, "customerId": profile},
+    ]
+    queue(runtime.worker, private_serial, NOW, None)
+    queue(runtime.worker, private_serial, NOW, profile)
+    queue(runtime.worker, "unresolved", NOW, runtime.login.customer_id)
+    await runtime.worker.task
+
+    assert len(voice(runtime)) == 1
+    assert "destinationUserId_present=False vs_account=field-missing" in caplog.text
+    assert "destinationUserId_present=True vs_account=different" in caplog.text
+    assert "destinationUserId_present=True vs_account=equal" in caplog.text
+    assert "customerId_present=False vs_account=field-missing" in caplog.text
+    assert "same_device_different=['" in caplog.text
+    assert "same_device_equal=['" in caplog.text
+    assert "matched_and_retired=['" in caplog.text
+    assert "retained=['" in caplog.text
+    assert "retired_unresolved=['" in caplog.text
+    assert "private-" not in caplog.text
