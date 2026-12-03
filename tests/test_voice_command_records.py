@@ -519,3 +519,41 @@ async def test_activity_resumes_after_authentication_recovers(runtime, monkeypat
     worker.hint(later)
     await worker.task
     assert [item["summary"] for item in voice(runtime)] == ["after relogin"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("current_offset", "first_offset"),
+    [(-10_000, -30_000), (-40_000, -30_000), (-40_000, 100)],
+    ids=["does-not-advance", "advances-before-hint", "advances-after-hint"],
+)
+async def test_incomplete_page_does_not_retire_hint_burst(
+    runtime, current_offset, first_offset
+):
+    """A first eligible command can coexist with a newer record still missing."""
+    await refresh_last_called(
+        runtime.hass,
+        runtime.login,
+        EMAIL,
+        {
+            "serialNumber": ECHO,
+            "timestamp": NOW + current_offset,
+            "summary": "current",
+        },
+        force=True,
+    )
+    first = record(ECHO, NOW + first_offset, "first eligible")
+    delayed = record(SONOS, NOW + 600, "delayed newer")
+    runtime.history.side_effect = [[first], [first, delayed]]
+
+    runtime.worker.hint(NOW)
+    await runtime.worker.task
+
+    summaries = [entry["summary"] for entry in voice(runtime)]
+    assert "first eligible" in summaries
+    assert runtime.history.await_count == 2, (
+        f"retired with pending={runtime.worker.pending!r}, events={summaries}, "
+        f"Last Called offset={runtime.account['last_called']['timestamp'] - NOW}"
+    )
+    assert summaries == ["first eligible", "delayed newer"]
+    assert runtime.account["last_called"]["timestamp"] == NOW + 600

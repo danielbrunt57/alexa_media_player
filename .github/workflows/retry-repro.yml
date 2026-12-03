@@ -1,0 +1,13 @@
+name: Last Called retry counterexamples
+on:
+  push:
+    branches: [validation/last-called-retry-repro]
+jobs:
+  focused:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/workflows/poetry-composite-action
+      - run: bash tests/setup.sh
+      - run: poetry install
+      - run: poetry run pytest -q -p no:sugar --timeout=9 tests/test_voice_command_records.py
