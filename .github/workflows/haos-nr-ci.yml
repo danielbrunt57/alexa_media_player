@@ -1,0 +1,33 @@
+name: HAOS NR wheel contract and focused validation
+on:
+  push:
+    branches: [validation/haos-nr-ci]
+jobs:
+  wheel:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/workflows/poetry-composite-action
+      - run: bash tests/setup.sh
+      - run: poetry install
+      - run: |
+          git clone --quiet https://gitlab.com/b366/alexapy.git /tmp/alexapy-haos
+          git -C /tmp/alexapy-haos checkout --quiet 91e4798362a5435034ae67e20c05a90dbe8c9989
+          sed -i 's/^version = "1.40.0"$/version = "1.40.0.post540"/' /tmp/alexapy-haos/pyproject.toml
+          printf 'SOURCE_COMMIT = "91e4798362a5435034ae67e20c05a90dbe8c9989"\n' >/tmp/alexapy-haos/alexapy/_haos_validation.py
+          poetry run pip install --no-deps /tmp/alexapy-haos
+      - run: |
+          poetry run python - <<'PYTHON'
+          import asyncio
+          from importlib.metadata import version
+          from alexapy import AlexaAPI
+          from alexapy._haos_validation import SOURCE_COMMIT
+          assert version("AlexaPy") == "1.40.0.post540"
+          assert SOURCE_COMMIT == "91e4798362a5435034ae67e20c05a90dbe8c9989"
+          assert callable(AlexaAPI.get_entity_state_gql)
+          assert callable(AlexaAPI.set_light_state_gql)
+          assert asyncio.run(AlexaAPI._normalize_history_record(None, {"customerId":"test"}))["customerId"] == "test"
+          assert "customerId" not in asyncio.run(AlexaAPI._normalize_history_record(None, {}))
+          PYTHON
+      - run: poetry run pytest -q --timeout=9 -p no:sugar tests/test_voice_command_records.py tests/test_last_called_transition.py tests/test_graphql_smart_home_control.py tests/test_update_data_timeout.py
+      - run: poetry run pytest -q --timeout=9 -n auto -p no:sugar tests
