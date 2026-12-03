@@ -20,7 +20,6 @@ EMAIL = "test@example.com"
 NOW = 1_790_000_000_000
 ECHO = "ECHO"
 SONOS = "SONOS"
-CUSTOMER = "profile"
 ORIGINAL_HISTORY = activity.AlexaAPI.get_customer_history_records
 EQ = {"bass": 6, "midrange": 0, "treble": 0}
 SONOS_VOLUME = {"volumeSetting": 13, "isMuted": False}
@@ -30,7 +29,6 @@ def record(serial, ts, summary, kind="GENERAL", response=None):
     """Build an AlexaPy-normalized history record."""
     return {
         "deviceSerialNumber": serial,
-        "customerId": CUSTOMER,
         "creationTimestamp": ts,
         "description": {"summary": summary},
         "utteranceType": kind,
@@ -74,16 +72,16 @@ def runtime(monkeypatch):
     )
 
 
-def queue(worker, serial, timestamp, customer=CUSTOMER):
+def queue(worker, serial, timestamp):
     """Inject a synthetic local receipt time, independently of retry pacing."""
     activity.time.time.return_value = timestamp / 1000
-    worker.hint(serial, customer, "test")
+    worker.hint(serial, "test")
 
 
 def observe(push, serial, payload, receipt):
-    """Send a push for the test profile at a fixed local time."""
+    """Send a push at a fixed local time."""
     activity.time.time.return_value = receipt / 1000
-    push(serial, {**payload, "destinationUserId": CUSTOMER})
+    push(serial, payload)
 
 
 def voice(runtime):
@@ -411,7 +409,7 @@ async def test_forced_and_automatic_history_paths_with_pending_hint(
     queue(worker, SONOS, NOW)
     await refresh_last_called(runtime.hass, runtime.login, EMAIL, force=True)
     runtime.history.assert_not_awaited()
-    assert worker.pending == {(SONOS, CUSTOMER): NOW}
+    assert worker.pending == {SONOS: NOW}
     assert runtime.account["last_called"]["serialNumber"] == SONOS
     assert runtime.account["last_called"]["timestamp"] == NOW + 20
     assert runtime.account["last_called"]["summary"] == "latest"
@@ -541,7 +539,6 @@ async def test_alexapy_one_page_defaults_and_normalizes_alexa_plus(
             "customerHistoryRecords": [
                 {
                     "recordKey": f"record#customer#type#{SONOS}",
-                    "customerId": CUSTOMER,
                     "timestamp": NOW,
                     "utteranceType": "NO_TEXT_OR_AUDIO_STORED",
                     "voiceHistoryRecordItems": [
@@ -567,16 +564,6 @@ async def test_alexapy_one_page_defaults_and_normalizes_alexa_plus(
     monkeypatch.setattr(activity.AlexaAPI, "_request_customer_history_page", page)
     monkeypatch.setattr(
         activity.AlexaAPI, "find_wake_word", AsyncMock(return_value="Alexa")
-    )
-    normalize = activity.AlexaAPI._normalize_history_record
-
-    async def normalize_with_customer(login, raw):
-        normalized = await normalize(login, raw)
-        normalized.setdefault("customerId", raw["customerId"])
-        return normalized
-
-    monkeypatch.setattr(
-        activity.AlexaAPI, "_normalize_history_record", normalize_with_customer
     )
     before = int((time.time() + 86_400) * 1000)
     queue(runtime.worker, SONOS, NOW)
@@ -662,20 +649,20 @@ async def test_activity_resumes_after_authentication_recovers(runtime, monkeypat
     assert [item["summary"] for item in voice(runtime)] == ["after relogin"]
 
 
-@pytest.mark.parametrize("customer", [None, "", "other"])
-async def test_missing_or_other_profile_cannot_resolve(runtime, customer):
-    worker = runtime.worker
-    raw = record(ECHO, NOW, "unmatched")
-    if customer is None:
-        del raw["customerId"]
-    else:
-        raw["customerId"] = customer
-    runtime.history.side_effect = [[raw], [raw], [raw, record(ECHO, NOW + 1, "match")]]
-    queue(worker, ECHO, NOW, None)
-    assert worker.task is None
-    queue(worker, ECHO, NOW)
-    await worker.task
-    assert runtime.history.await_count == 3
+@pytest.mark.parametrize("with_metadata", [False, True])
+async def test_matching_ignores_customer_metadata(runtime, with_metadata):
+    """Matching depends only on the device within the account's history stream."""
+    push = SONOS_VOLUME.copy()
+    raw = record(SONOS, NOW, "match")
+    if with_metadata:
+        push["destinationUserId"] = "push-profile"
+        raw["customerId"] = "different-rvh-profile"
+
+    observe(runtime.worker.observe_volume, SONOS, push, NOW)
+    runtime.history.return_value = [raw]
+    await runtime.worker.task
+
+    runtime.history.assert_awaited_once()
     assert [event["summary"] for event in voice(runtime)] == ["match"]
 
 

@@ -268,7 +268,7 @@ async def test_unload_cancels_active_history_request(hass, account, monkeypatch)
     runtime["login_obj"].save_cookiefile = AsyncMock()
     runtime["login_obj"].close = AsyncMock()
     monkeypatch.setattr(hass.config_entries, "async_forward_entry_unload", AsyncMock())
-    worker.hint("echo", "profile", "test")
+    worker.hint("echo", "test")
     await asyncio.wait_for(started.wait(), 2)
 
     assert await async_unload_entry(hass, MockConfigEntry(data={"email": EMAIL}))

@@ -94,21 +94,22 @@ Only a new transition rewrites player states, refreshes notify targets, and
 fires the public Last Called event.
 
 Qualifying volume and equalizer pushes create pending entries keyed by device
-serial and destination customer. A first or unchanged volume push can qualify
+serial within the account. A first or unchanged volume push can qualify
 without an equalizer push. AMP uses local receipt time, as alexa-remote2 8.1.1
 does, and fetches one shared account history page per attempt.
 
-A meaningful record can resolve an entry if its serial and raw RVH customer
-match the push, its timestamp is within the reference implementation's
+A meaningful record can resolve an entry if its serial
+matches the push, its timestamp is within the reference implementation's
 10-second tolerance, and it is newer than that device's activity watermark.
 The initial watermark is 30 seconds before the page is processed. A page can
 resolve several entries. AMP publishes the matches immediately, retries only
 unresolved entries within its existing three-attempt budget, and keeps hints
 that arrive during the read or publication for a later snapshot.
 
-Pushes and records need explicit customer metadata. AMP cannot match raw RVH
-customer identity with AlexaPy 1.40.0 alone. A release containing AlexaPy
-!540 is required before shipping this worker. An unhinted Sonos or other
+Unlike alexa-remote2, this release uses account-local serial matching and
+does not compare customer identifiers. Explicit customer matching is deferred
+until a published AlexaPy release contains !540's optional RVH metadata.
+An unhinted Sonos or other
 device cannot resolve an Echo hint, even during cross-device arbitration.
 Independent explicit refresh can still retrieve Last Called from history.
 
