@@ -1,0 +1,84 @@
+# Phase 2 GraphQL live validation
+
+Use a disposable Linux Home Assistant Container with its own configuration directory and a test Amazon account with safe test loads. These instructions use a fresh Home Assistant 2026.11.3 configuration. See the [Home Assistant Container documentation](https://www.home-assistant.io/installation/linux#install-home-assistant-container).
+
+AMP pins published AlexaPy 1.40.0, which includes both GraphQL APIs. Use the
+Phase 2 branch and record the exact AMP commit and installed AlexaPy version
+with each result.
+
+## Install
+
+1. On a disposable Linux host, run the commands below in a fresh directory.
+2. Open the container on loopback, finish onboarding and add Alexa Media Player with the test account. Enable **Extended entity discovery** for lights and plugs.
+3. Verify the installed AlexaPy version and both APIs after adding the integration.
+
+```sh
+set -eu
+git clone --branch draft/graphql-smart-home-control https://github.com/danielbrunt57/alexa_media_player.git amp
+git -C amp rev-parse HEAD
+mkdir -p ha-phase2-config/custom_components
+cp -a amp/custom_components/alexa_media ha-phase2-config/custom_components/
+docker run -d --name ha-alexa-phase2   -p 127.0.0.1:18123:8123   --mount "type=bind,source=$PWD/ha-phase2-config,target=/config"   ghcr.io/home-assistant/home-assistant:2026.11.3
+```
+
+```sh
+docker exec ha-alexa-phase2 python -c 'import alexapy; from importlib.metadata import version; assert version("alexapy") == "1.40.0"; assert hasattr(alexapy.AlexaAPI, "get_entity_state_gql"); assert hasattr(alexapy.AlexaAPI, "set_light_state_gql")'
+```
+
+## Live test matrix
+
+Record pass, fail or unsupported for each row. Record marketplace, device model, exact AMP and AlexaPy revisions, UTC timestamps, the Alexa app's displayed values and Home Assistant's observed values. Use a colour-capable bulb for the colour rows.
+
+| Case                      | How to exercise it                                                                                                                              | Observe                                                                                    |
+| ------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------ |
+| Echo temperature          | Compare with the Alexa app across several polls and one reload.                                                                                 | Value, units, freshness and availability                                                   |
+| Seven AQM metrics         | Compare temperature, humidity, CO, PM2.5, PM10, VOC and AQI individually. Repeat after reload.                                                  | Each value and unit, with a separate result for all seven                                  |
+| AQM LED                   | Turn it off and on from HA and repeat from the Alexa app if available.                                                                          | Physical indicator and switch feedback                                                     |
+| Smart plug                | Toggle off and on in HA with a safe test load.                                                                                                  | Physical response and switch feedback                                                      |
+| Bulb power                | Toggle off and on in HA.                                                                                                                        | Physical response and light feedback                                                       |
+| Brightness                | Test zero, intermediate and maximum. Record whether the HA UI converts zero to off.                                                             | Values sent and read back, including integer HA brightness and device-specific clamping    |
+| Colour                    | Set two distinct hues and a lower saturation.                                                                                                   | Colour feedback and brightness retained or explicitly updated                              |
+| Colour mode               | On a bulb supporting both modes, set a saturated RGB colour, then warm and cool white, then a different saturated RGB colour.                   | Physical output, HA `color_mode` in both directions, and reported kelvin or colour         |
+| External changes          | Change plug, light and supported attributes in the Alexa app while HA is idle.                                                                  | HA feedback on the next poll                                                               |
+| Post-mutation convergence | Make successive changes, including after integration reload.                                                                                    | Time to confirmed state and any old sample shown after a newer one                         |
+| Rejection and offline     | Disconnect a test endpoint and issue a command. Capture any naturally rejected or unsupported command.                                          | HA error, no optimistic state change and no Phoenix retry for the rejected GraphQL command |
+| Unmapped device           | If available, toggle a discovered light or plug with no GraphQL endpoint mapping.                                                               | Phoenix control is used directly, with no GraphQL mutation for that entity                 |
+| Accounts and recovery     | If a second test account is available, use different devices and reauthenticate one account. Disable and re-enable a test entity during a poll. | Each account and entity retains only its own eligible samples                              |
+
+For zero brightness, distinguish an HA service call that becomes a power-off command from an actual GraphQL brightness payload of zero. The latter is covered by the AlexaPy mock even if the HA frontend converts zero to off.
+
+For a rapid-command smoke test, start at 20% brightness, set brightness to 80%,
+then send two colour-only commands in quick succession. Confirm the bulb stays
+at 80%. The coordinator cooldown governs refresh scheduling. A completed refresh
+can still retain the previous brightness sample. Count the live result as
+evidence of stale-sample handling only if the coordinator demonstrably still
+holds the 20% sample when each colour command is sent. The
+[automated regression tests](../tests/test_graphql_smart_home_control.py)
+deterministically hold the sample at 20% and verify that the colour arguments
+passed to `set_light_state_gql` specify 80% brightness for both commands,
+including when the confirmation refresh raises.
+
+## Abbotsford HAOS smoke test
+
+Record the exact AMP candidate SHA, HAOS/Core versions, AlexaPy 1.40.0 and the
+Amazon marketplace. Use a harmless load on the Amazon Wi-Fi Smart Plug.
+
+1. Toggle the plug and a Sengled Bluetooth bulb from Home Assistant. Confirm
+   physical output and HA state, then repeat from the Alexa app and watch HA
+   converge. Try back-to-back changes and watch for a return to stale state.
+2. On a dimmable Sengled bulb, check low, medium and full brightness. On
+   a bulb that supports both colour modes, run the RGB-to-warm/cool-to-RGB
+   sequence and check `color_mode` in Developer Tools → States. Record
+   unsupported capabilities as such.
+3. Reload the integration, repeat one plug and bulb change, and record
+   pass, fail or unsupported, including any lag or errors.
+
+## Diagnostics and evidence
+
+- Record the command time and collect only the surrounding lines from the disposable container. For example, retrieve recent logs locally with `docker logs --since 5m ha-alexa-phase2`. Use normal logging first and enable integration debug logging only while reproducing a specific failure.
+- Share a hand-redacted excerpt with HTTP method, path, status, GraphQL operation name, error code, and command-to-feedback latency. Replace endpoint, appliance, device, account and serial IDs with consistent labels. Remove email addresses, cookies, tokens, CSRF fields, authorization headers, credentials, request or response bodies, and any login or proxy URLs containing query strings. Keep HA backups, diagnostics bundles and Amazon login files private. Unrelated devices may independently poll Phoenix. Attribute requests to the tested endpoint and operation before concluding that a retry occurred.
+- Linux regression tests use mocked device responses. The [US report](https://github.com/alandtse/alexa_media_player/issues/3705#issuecomment-7228471047) supplies observed Phoenix 403 evidence. Existing clients corroborate the proposed [GraphQL command shapes](https://github.com/johnccarroll/homebridge-alexa-sync/tree/bcefdd00f8e4615fa06f6793fd7d22fb823c0d7c/src/providers/alexa), while AMP's AQM LED supplies the instance-specific precedent. Record successful live results only from the exact combined revisions and account tested.
+
+## Rollback
+
+Stop the test container with `docker stop ha-alexa-phase2`. Preserve its config and private logs if needed. To return the disposable instance to a previously working version, start a fresh container with the prior AMP release and a matching pretest config backup, without the draft integration files. Restore the config only into the disposable instance. If no prior working version exists, leave the test instance stopped or create a clean published-build comparison.

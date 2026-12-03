@@ -7,9 +7,14 @@ login object changes. Failed rediscovery keeps the current login's snapshot.
 Partial state responses preserve the original sample timestamps for metrics
 missing from the reply.
 
-Published AlexaPy 1.40.0 provides the GraphQL state API and is pinned by AMP.
-Discovery responses without endpoint IDs still use Phoenix. Guard, lights,
-switches, and standalone contact and battery sensors also use Phoenix in Phase 1.
+Published AlexaPy 1.40.0 provides both GraphQL APIs and is pinned by AMP.
+Mapped Echo temperatures, AQM entities, lights, and smart switches use GraphQL. Without a usable mapping or the
+required APIs, lights and smart switches continue to poll through Phoenix.
+Guard and standalone contact and battery sensors remain on Phoenix.
+
+This describes polling. With the GraphQL control API available, a light or
+smart switch command requires a current account mapping. Rejected GraphQL
+commands do not retry through Phoenix.
 
 ## Validation
 
@@ -18,7 +23,7 @@ Install the locked dependencies with Poetry and run the focused tests and the fu
 ```sh
 poetry install
 bash tests/setup.sh
-poetry run pytest -q tests/test_alexa_entity.py tests/test_update_data_timeout.py tests/test_aqm_led.py tests/test_sensor.py
+poetry run pytest -q tests/test_alexa_entity.py tests/test_update_data_timeout.py tests/test_aqm_led.py tests/test_sensor.py tests/test_graphql_smart_home_control.py
 poetry run pytest -q tests
 ```
 
