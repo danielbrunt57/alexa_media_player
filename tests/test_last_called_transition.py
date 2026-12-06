@@ -288,6 +288,7 @@ async def test_alias_refresh_reconciles_cached_last_called(hass, account):
     await hass.async_block_till_done()
     assert "alexa_media_last_called" not in notify.registered_targets
     events = async_capture_events(hass, EVENT)
+    current.schedule_update_ha_state = Mock()
     await current.refresh(
         {
             "accountName": "CURRENT",
@@ -297,7 +298,7 @@ async def test_alias_refresh_reconciles_cached_last_called(hass, account):
             "appDeviceList": [{"serialNumber": "LATE_ALIAS"}],
             "deviceOwnerCustomerId": "test",
             "softwareVersion": "1",
-            "online": False,
+            "online": True,
             "capabilities": [],
             "clusterMembers": [],
             "parentClusters": [],
