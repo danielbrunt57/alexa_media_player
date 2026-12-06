@@ -9,7 +9,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: fcb4eecc09ea65dc5e6445974190851b51dbeb9f
+          ref: 2059b747978d33f94adb8de56103a9f47995fa3f
       - uses: ./.github/workflows/poetry-composite-action
       - run: bash tests/setup.sh
       - run: poetry install
