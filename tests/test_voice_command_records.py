@@ -485,12 +485,12 @@ async def test_probe_waiting_for_account_lock_respects_force_429(runtime, monkey
     forced = asyncio.create_task(
         refresh_last_called(runtime.hass, runtime.login, EMAIL, force=True)
     )
-    await asyncio.wait_for(started.wait(), 2)
-    queue(runtime.worker, SONOS, NOW)
-    await real_sleep(0)
-    await real_sleep(0)
-    await real_sleep(0)
     try:
+        await asyncio.wait_for(started.wait(), 2)
+        queue(runtime.worker, SONOS, NOW)
+        await real_sleep(0)
+        await real_sleep(0)
+        await real_sleep(0)
         release.set()
         await forced
         await asyncio.wait_for(cooldown.wait(), 2)
@@ -498,11 +498,19 @@ async def test_probe_waiting_for_account_lock_respects_force_429(runtime, monkey
         assert runtime.account["last_called_api_lock"].locked() is False
         clock.monotonic.return_value = runtime.account["activity_backoff_until"]
         runtime.history.return_value = [record(SONOS, NOW, "after cooldown")]
+    except BaseException:
+        forced.cancel()
+        if runtime.worker.task is not None:
+            runtime.worker.task.cancel()
+        raise
     finally:
         release.set()
         release_backoff.set()
-        await runtime.worker.task
-        await forced
+        tasks = [forced]
+        if runtime.worker.task is not None:
+            tasks.append(runtime.worker.task)
+        await asyncio.gather(*tasks, return_exceptions=True)
+    await runtime.worker.task
     runtime.history.assert_awaited_once()
     assert runtime.account["last_called"]["serialNumber"] == SONOS
 

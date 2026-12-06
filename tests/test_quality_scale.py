@@ -342,11 +342,15 @@ async def test_last_called_waits_for_all_accounts_and_shares_running_refresh(
     first = asyncio.create_task(
         services.last_call_handler(MagicMock(data={"email": [EMAIL]}))
     )
-    await started[EMAIL].wait()
-    shared = accounts[EMAIL]["service_update_last_called_task"]
-    all_accounts = asyncio.create_task(services.last_call_handler(MagicMock(data={})))
+    callers = [first]
     try:
-        await started[other_email].wait()
+        await asyncio.wait_for(started[EMAIL].wait(), 2)
+        shared = accounts[EMAIL]["service_update_last_called_task"]
+        all_accounts = asyncio.create_task(
+            services.last_call_handler(MagicMock(data={}))
+        )
+        callers.append(all_accounts)
+        await asyncio.wait_for(started[other_email].wait(), 2)
         assert accounts[EMAIL]["service_update_last_called_task"] is shared
         assert not first.done()
         assert not all_accounts.done()
@@ -372,10 +376,14 @@ async def test_last_called_waits_for_all_accounts_and_shares_running_refresh(
             await shared
         assert not all_accounts.done()
         assert callback.await_count == 2
+    except BaseException:
+        for caller in callers:
+            caller.cancel()
+        raise
     finally:
         for event in release.values():
             event.set()
-        await asyncio.gather(first, all_accounts, return_exceptions=True)
+        await asyncio.gather(*callers, return_exceptions=True)
     await all_accounts
     assert all(
         "service_update_last_called_task" not in acct for acct in accounts.values()
