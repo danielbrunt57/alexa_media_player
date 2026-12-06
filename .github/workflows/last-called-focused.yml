@@ -1,0 +1,16 @@
+name: Focused Last Called Linux tests
+on:
+  push:
+    branches: [validation/nr-5241-focused-ci]
+    paths: [.github/workflows/last-called-focused.yml]
+jobs:
+  focused:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: fcb4eecc09ea65dc5e6445974190851b51dbeb9f
+      - uses: ./.github/workflows/poetry-composite-action
+      - run: bash tests/setup.sh
+      - run: poetry install
+      - run: poetry run pytest -q --timeout=9 -p no:sugar tests/test_voice_command_records.py tests/test_last_called_transition.py tests/test_quality_scale.py tests/test_update_data_timeout.py
