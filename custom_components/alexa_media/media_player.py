@@ -361,22 +361,26 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
                 coordinator.async_add_listener(self.update)
 
             self._last_called_ready = True
-            if payload := account.get("last_called"):
-                players = tuple(
-                    player
-                    for player in account["entities"]["media_player"].values()
-                    if player is not None and player.last_called_ready
-                )
-                winner = last_called_player(players, payload["serialNumber"])
-                changed = [
-                    player
-                    for player in players
-                    if player.apply_last_called(payload, player is winner, live=False)
-                ]
-                for player in changed:
-                    player.async_write_ha_state()
-                if winner is self:
-                    await async_refresh_notify_targets(self.hass)
+            await self._reconcile_last_called(account)
+
+    async def _reconcile_last_called(self, account):
+        """Apply cached Last Called under the account transition lock."""
+        if payload := account.get("last_called"):
+            players = tuple(
+                player
+                for player in account["entities"]["media_player"].values()
+                if player is not None and player.last_called_ready
+            )
+            winner = last_called_player(players, payload["serialNumber"])
+            changed = [
+                player
+                for player in players
+                if player.apply_last_called(payload, player is winner, live=False)
+            ]
+            for player in changed:
+                player.async_write_ha_state()
+            if changed or winner is self:
+                await async_refresh_notify_targets(self.hass)
 
     async def async_will_remove_from_hass(self):
         """Prepare to remove entity."""
@@ -843,6 +847,7 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
             self._device_type = device["deviceType"]
             self._device_type_friendly_name = device.get("deviceTypeFriendlyName")
             self._device_serial_number = device["serialNumber"]
+            aliases_changed = self._app_device_list != device["appDeviceList"]
             self._app_device_list = device["appDeviceList"]
             self._device_owner_customer_id = device["deviceOwnerCustomerId"]
             self._software_version = device["softwareVersion"]
@@ -874,6 +879,19 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
                         self.account,
                         ex,
                     )
+            if aliases_changed and self.hass and self.last_called_ready:
+                accounts = self.hass.data.get(DATA_ALEXAMEDIA, {}).get("accounts", {})
+                email = self._login.email
+                if account := accounts.get(email):
+                    async with account.setdefault(
+                        "last_called_transition_lock", asyncio.Lock()
+                    ):
+                        if (
+                            accounts.get(email) is account
+                            and not account.get("last_called_unloading")
+                            and account.get("login_obj") is self._login
+                        ):
+                            await self._reconcile_last_called(account)
         session = None
         api_call = False
         if self.available:

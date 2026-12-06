@@ -89,10 +89,11 @@ event includes the selected player's `entity_id` and its existing
 
 The `alexa_media.update_last_called` action waits for each selected account's
 history refresh to finish. It reads directly even if a push probe is pending,
-and shares the account's API lock and rate-limit cooldown. An unchanged or
-older result sends the compatibility signal with the cached Last Called value.
-Only a new transition rewrites player states, refreshes notify targets, and
-fires the public Last Called event.
+and shares the account's API lock and rate-limit cooldown. During an active
+cooldown the action can return without a history read. An unchanged or older result sends the compatibility signal with the cached Last Called value.
+A new transition writes player states, refreshes notify targets, and fires
+the public Last Called event. Alias changes can reconcile cached states and
+notify targets without replaying that event.
 
 Qualifying volume and equalizer pushes create pending entries keyed by device
 serial within the account. A first or unchanged volume push can qualify

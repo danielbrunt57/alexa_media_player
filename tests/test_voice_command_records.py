@@ -63,12 +63,19 @@ def runtime(monkeypatch):
     clock.time.return_value = NOW / 1000
     monkeypatch.setattr(activity, "time", clock)
 
+    update_dnd = AsyncMock()
+
     async def publish(records):
-        return await publish_activity(hass, account, login, records)
+        await publish_activity(hass, account, login, records, update_dnd)
 
     worker = ActivityWorker(hass, account, login, AsyncMock(side_effect=publish))
     return SimpleNamespace(
-        account=account, login=login, hass=hass, history=history, worker=worker
+        account=account,
+        login=login,
+        hass=hass,
+        history=history,
+        worker=worker,
+        update_dnd=update_dnd,
     )
 
 
@@ -732,3 +739,34 @@ async def test_replaced_worker_keeps_account_watermarks(runtime):
     queue(replacement, ECHO, NOW + 1)
     await replacement.task
     assert [event["summary"] for event in voice(runtime)] == ["first", "next"]
+
+
+async def test_same_login_reuses_worker_and_preserves_hint(runtime):
+    """Repeated setup preserves queued work and uses the latest publisher."""
+    runtime.account["activity_worker"] = worker = runtime.worker
+    queue(worker, ECHO, NOW)
+    runtime.history.return_value = [record(ECHO, NOW, "lights on")]
+    publish = AsyncMock(wraps=worker.publish)
+    assert (
+        ActivityWorker.for_account(
+            runtime.hass, runtime.account, runtime.login, publish
+        )
+        is worker
+    )
+    await asyncio.wait_for(worker.task, 2)
+    publish.assert_awaited_once()
+    assert [item["serial"] for item in voice(runtime)] == [ECHO]
+
+
+async def test_dnd_refresh_for_matched_command_when_another_device_wins(runtime):
+    """A single DND refresh covers older commands in the same matched page."""
+    queue(runtime.worker, ECHO, NOW)
+    queue(runtime.worker, SONOS, NOW)
+    runtime.history.return_value = [
+        record(ECHO, NOW, "turn on do not disturb"),
+        record(ECHO, NOW + 1, "turn off do not disturb"),
+        record(SONOS, NOW + 2, "lights on"),
+    ]
+    await asyncio.wait_for(runtime.worker.task, 2)
+    assert runtime.account["last_called"]["serialNumber"] == SONOS
+    runtime.update_dnd.assert_awaited_once_with(runtime.login)

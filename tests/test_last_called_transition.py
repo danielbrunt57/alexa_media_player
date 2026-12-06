@@ -4,6 +4,7 @@ import asyncio
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
+from homeassistant.const import STATE_UNAVAILABLE
 from homeassistant.core import callback
 import pytest
 from pytest_homeassistant_custom_component.common import (
@@ -49,7 +50,9 @@ async def account(hass):
 
         def write_state():
             hass.states.async_set(
-                player.entity_id, "idle", player.extra_state_attributes
+                player.entity_id,
+                "idle" if player.available else STATE_UNAVAILABLE,
+                player.extra_state_attributes,
             )
 
         player.async_write_ha_state = Mock(side_effect=write_state)
@@ -240,6 +243,7 @@ async def test_player_added_after_history_refresh(hass, account):
 
     state = hass.states.get(current.entity_id)
     assert state.attributes["last_called"] is True
+    assert state.state == STATE_UNAVAILABLE
     assert state.attributes["available"] is False
     assert notify.registered_targets["alexa_media_last_called"] == "CURRENT"
     assert not events
@@ -275,3 +279,39 @@ async def test_unload_cancels_active_history_request(hass, account, monkeypatch)
     assert worker.task.cancelled()
     assert not runtime["last_called_api_lock"].locked()
     publish_records.assert_not_awaited()
+
+
+async def test_alias_refresh_reconciles_cached_last_called(hass, account):
+    """New aliases update state and notify routing without replaying the event."""
+    runtime, _, current, notify = account
+    await publish(hass, runtime, "LATE_ALIAS", TIMESTAMP)
+    await hass.async_block_till_done()
+    assert "alexa_media_last_called" not in notify.registered_targets
+    events = async_capture_events(hass, EVENT)
+    await current.refresh(
+        {
+            "accountName": "CURRENT",
+            "deviceFamily": "ECHO",
+            "deviceType": "ECHO",
+            "serialNumber": "CURRENT",
+            "appDeviceList": [{"serialNumber": "LATE_ALIAS"}],
+            "deviceOwnerCustomerId": "test",
+            "softwareVersion": "1",
+            "online": False,
+            "capabilities": [],
+            "clusterMembers": [],
+            "parentClusters": [],
+            "auth_info": {
+                "authenticated": True,
+                "canAccessPrimeMusicContent": False,
+                "customerEmail": EMAIL,
+                "customerId": "test",
+                "customerName": "Test",
+            },
+        },
+        skip_api=True,
+    )
+    await hass.async_block_till_done()
+    assert hass.states.get(current.entity_id).attributes["last_called"] is True
+    assert notify.registered_targets["alexa_media_last_called"] == "CURRENT"
+    assert not events

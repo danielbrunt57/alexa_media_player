@@ -157,7 +157,7 @@ async def refresh_last_called(hass, login_obj, email, last_called=None, force=Fa
     )
 
 
-async def publish_activity(hass, account, login, found):
+async def publish_activity(hass, account, login, found, update_dnd_state):
     """Publish matched commands and consider the newest for Last Called."""
     if account.get("last_called_unloading") or account.get("login_obj") is not login:
         return None
@@ -177,4 +177,5 @@ async def publish_activity(hass, account, login, found):
     await publish_last_called(
         hass, login.email, winner, account=account, login_obj=login
     )
-    return winner
+    if any(is_dnd_voice_toggle(voice) for voice in found):
+        await update_dnd_state(login)

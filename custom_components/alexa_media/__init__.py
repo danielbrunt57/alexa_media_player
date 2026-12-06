@@ -111,7 +111,7 @@ from .helpers import (
     report_relogin_required,
     safe_get,
 )
-from .last_called import is_dnd_voice_toggle, publish_activity, refresh_last_called
+from .last_called import publish_activity, refresh_last_called
 from .metrics import AlexaMetrics, get_metrics
 from .notify import async_unload_entry as notify_async_unload_entry
 from .runtime_data import AlexaRuntimeData
@@ -2400,15 +2400,13 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
     activity_account = hass.data[DATA_ALEXAMEDIA]["accounts"][email]
 
     async def process_activity(records):
-        winner = await publish_activity(hass, activity_account, login_obj, records)
-        if winner and is_dnd_voice_toggle(winner):
-            await update_dnd_state(login_obj)
-        return bool(winner)
+        await publish_activity(
+            hass, activity_account, login_obj, records, update_dnd_state
+        )
 
-    if previous_activity := activity_account.get("activity_worker"):
-        previous_activity.stop()
-    activity = ActivityWorker(hass, activity_account, login_obj, process_activity)
-    activity_account["activity_worker"] = activity
+    activity = ActivityWorker.for_account(
+        hass, activity_account, login_obj, process_activity
+    )
 
     _t = time.monotonic()
     http2_enabled = hass.data[DATA_ALEXAMEDIA]["accounts"][email]["http2"] = (

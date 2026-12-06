@@ -101,7 +101,7 @@ async def history_request(hass, account, login) -> AsyncIterator[bool]:
                 max(
                     previous * 2,
                     LAST_CALLED_429_BACKOFF_INITIAL_S,
-                    random.uniform(30, 63),  # nosec B311
+                    random.uniform(LAST_CALLED_429_BACKOFF_INITIAL_S, 63),  # nosec B311
                 ),
                 LAST_CALLED_429_BACKOFF_MAX_S,
             )
@@ -152,6 +152,18 @@ class ActivityWorker:
         self.volumes: dict[str, tuple[tuple, int]] = {}
         self.equalizers: dict[str, tuple[tuple, int]] = {}
         _LOGGER.debug("%s: Created account activity worker", self.email)
+
+    @classmethod
+    def for_account(cls, hass, account, login, publish):
+        """Reuse the live worker while setup keeps the same login."""
+        worker = account.get("activity_worker")
+        if worker is not None:
+            if worker.login is login and not worker.stopped:
+                worker.publish = publish
+                return worker
+            worker.stop()
+        worker = account["activity_worker"] = cls(hass, account, login, publish)
+        return worker
 
     def stop(self) -> None:
         """Retire a replaced worker and cancel its outstanding request."""
