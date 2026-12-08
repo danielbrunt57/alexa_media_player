@@ -3,10 +3,11 @@
 import asyncio
 import time
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import AsyncMock, MagicMock, Mock
 
 from alexapy.errors import AlexapyConnectionError, AlexapyTooManyRequestsError
 import pytest
+from runtime_test_helpers import install_account
 
 from custom_components.alexa_media import activity
 from custom_components.alexa_media.activity import ActivityWorker
@@ -20,6 +21,7 @@ EMAIL = "test@example.com"
 NOW = 1_790_000_000_000
 ECHO = "ECHO"
 SONOS = "SONOS"
+CUSTOMER = "test-profile"
 ORIGINAL_HISTORY = activity.AlexaAPI.get_customer_history_records
 EQ = {"bass": 6, "midrange": 0, "treble": 0}
 SONOS_VOLUME = {"volumeSetting": 13, "isMuted": False}
@@ -29,6 +31,7 @@ def record(serial, ts, summary, kind="GENERAL", response=None):
     """Build an AlexaPy-normalized history record."""
     return {
         "deviceSerialNumber": serial,
+        "customerId": CUSTOMER,
         "creationTimestamp": ts,
         "description": {"summary": summary},
         "utteranceType": kind,
@@ -45,8 +48,8 @@ def runtime(monkeypatch):
         close_requested=False,
         session=SimpleNamespace(closed=False),
     )
-    account = {"login_obj": login}
-    hass = Mock(data={DATA_ALEXAMEDIA: {"accounts": {EMAIL: account}}})
+    hass = MagicMock(data={DATA_ALEXAMEDIA: {}})
+    account = install_account(hass, EMAIL, {"login_obj": login})
     hass.async_create_background_task.side_effect = (
         lambda coro, name: asyncio.create_task(coro, name=name)
     )
@@ -79,16 +82,16 @@ def runtime(monkeypatch):
     )
 
 
-def queue(worker, serial, timestamp):
+def queue(worker, serial, timestamp, customer=CUSTOMER):
     """Inject a synthetic local receipt time, independently of retry pacing."""
     activity.time.time.return_value = timestamp / 1000
-    worker.hint(serial, "test")
+    worker.hint(serial, customer, "test")
 
 
 def observe(push, serial, payload, receipt):
     """Send a push at a fixed local time."""
     activity.time.time.return_value = receipt / 1000
-    push(serial, payload)
+    push(serial, {**payload, "destinationUserId": CUSTOMER})
 
 
 def voice(runtime):
@@ -416,7 +419,7 @@ async def test_forced_and_automatic_history_paths_with_pending_hint(
     queue(worker, SONOS, NOW)
     await refresh_last_called(runtime.hass, runtime.login, EMAIL, force=True)
     runtime.history.assert_not_awaited()
-    assert worker.pending == {SONOS: NOW}
+    assert worker.pending == {(SONOS, CUSTOMER): NOW}
     assert runtime.account["last_called"]["serialNumber"] == SONOS
     assert runtime.account["last_called"]["timestamp"] == NOW + 20
     assert runtime.account["last_called"]["summary"] == "latest"
@@ -554,6 +557,7 @@ async def test_alexapy_one_page_defaults_and_normalizes_alexa_plus(
             "customerHistoryRecords": [
                 {
                     "recordKey": f"record#customer#type#{SONOS}",
+                    "customerId": CUSTOMER,
                     "timestamp": NOW,
                     "utteranceType": "NO_TEXT_OR_AUDIO_STORED",
                     "voiceHistoryRecordItems": [
@@ -664,20 +668,20 @@ async def test_activity_resumes_after_authentication_recovers(runtime, monkeypat
     assert [item["summary"] for item in voice(runtime)] == ["after relogin"]
 
 
-@pytest.mark.parametrize("with_metadata", [False, True])
-async def test_matching_ignores_customer_metadata(runtime, with_metadata):
-    """Matching depends only on the device within the account's history stream."""
-    push = SONOS_VOLUME.copy()
-    raw = record(SONOS, NOW, "match")
-    if with_metadata:
-        push["destinationUserId"] = "push-profile"
-        raw["customerId"] = "different-rvh-profile"
-
-    observe(runtime.worker.observe_volume, SONOS, push, NOW)
-    runtime.history.return_value = [raw]
-    await runtime.worker.task
-
-    runtime.history.assert_awaited_once()
+@pytest.mark.parametrize("customer", [None, "", "other"])
+async def test_missing_or_other_profile_cannot_resolve(runtime, customer):
+    worker = runtime.worker
+    raw = record(ECHO, NOW, "unmatched")
+    if customer is None:
+        del raw["customerId"]
+    else:
+        raw["customerId"] = customer
+    runtime.history.side_effect = [[raw], [raw], [raw, record(ECHO, NOW + 1, "match")]]
+    queue(worker, ECHO, NOW, None)
+    assert worker.task is None
+    queue(worker, ECHO, NOW)
+    await worker.task
+    assert runtime.history.await_count == 3
     assert [event["summary"] for event in voice(runtime)] == ["match"]
 
 
@@ -778,3 +782,36 @@ async def test_dnd_refresh_for_matched_command_when_another_device_wins(runtime)
     await asyncio.wait_for(runtime.worker.task, 2)
     assert runtime.account["last_called"]["serialNumber"] == SONOS
     runtime.update_dnd.assert_awaited_once_with(runtime.login)
+
+
+async def test_customer_hints_retire_individually_and_logs_mask_both_ids(
+    runtime, caplog
+):
+    """A match leaves a second profile on the same device eligible for retry."""
+    from alexapy.helpers import hide_serial, obfuscate
+
+    second_customer = "CUSTOMER-SECOND-PRIVATE"
+    first_record = record(SONOS, NOW, "first profile")
+    second_record = {
+        **record(SONOS, NOW + 1, "second profile"),
+        "customerId": second_customer,
+    }
+    push = {"destinationUserId": second_customer}
+    runtime.history.side_effect = [[first_record], [first_record, second_record]]
+    with caplog.at_level("DEBUG"):
+        queue(runtime.worker, SONOS, NOW)
+        queue(runtime.worker, SONOS, NOW, second_customer)
+        await runtime.worker.task
+
+    assert runtime.history.await_count == 2
+    assert [event["summary"] for event in voice(runtime)] == [
+        "first profile",
+        "second profile",
+    ]
+    assert CUSTOMER not in caplog.text
+    assert second_customer not in caplog.text
+    for sanitize in (hide_serial, obfuscate):
+        assert sanitize(push)["destinationUserId"] != second_customer
+        assert sanitize(second_record)["customerId"] != second_customer
+    assert push["destinationUserId"] == second_customer
+    assert second_record["customerId"] == second_customer

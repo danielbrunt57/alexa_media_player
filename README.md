@@ -96,23 +96,22 @@ the public Last Called event. Alias changes can reconcile cached states and
 notify targets without replaying that event.
 
 Qualifying volume and equalizer pushes create pending entries keyed by device
-serial within the account. A first or unchanged volume push can qualify
-without an equalizer push. AMP uses local receipt time, as alexa-remote2 8.1.1
+serial and destination customer within the account. A first or unchanged
+volume push can qualify without an equalizer push. AMP uses local receipt time, as alexa-remote2 8.1.1
 does, and fetches one shared account history page per attempt.
 
-A meaningful record can resolve an entry if its serial
-matches the push, its timestamp is within the reference implementation's
+A meaningful record can resolve an entry if its serial and RVH customer ID
+match the push, its timestamp is within the reference implementation's
 10-second tolerance, and it is newer than that device's activity watermark.
 The initial watermark is 30 seconds before the page is processed. A page can
 resolve several entries. AMP publishes the matches immediately, retries only
 unresolved entries within its existing three-attempt budget, and keeps hints
 that arrive during the read or publication for a later snapshot.
 
-Unlike alexa-remote2, this release uses account-local serial matching and
-does not compare customer identifiers. Explicit customer matching is deferred
-until a published AlexaPy release contains !540's optional RVH metadata.
-An unhinted Sonos or other
-device cannot resolve an Echo hint, even during cross-device arbitration.
+AlexaPy 1.40.1 supplies the RVH customer ID and masks both customer identifiers
+in debug payloads. A record missing its customer ID cannot resolve a push hint.
+An unhinted Sonos or other device cannot resolve an Echo hint, even during
+cross-device arbitration.
 Independent explicit refresh can still retrieve Last Called from history.
 
 AMP filters device arbitration, wake-word-only records, timeouts and empty or
@@ -218,6 +217,15 @@ the integration (with the account name obscured). The `force_logout` action mark
 accounts for reauthentication; it does not delete their cookie files. Cookie
 files contain authentication credentials and should not be shared or attached to
 issues.
+
+# Quality scale
+
+This integration declares the Home Assistant **Bronze** quality scale. The
+status of every rule is tracked in
+[`quality_scale.yaml`](custom_components/alexa_media/quality_scale.yaml), so the
+remaining Silver, Gold and Platinum work stays visible. See the
+[Home Assistant quality scale](https://developers.home-assistant.io/docs/core/integration-quality-scale/)
+for what each tier requires.
 
 # Further Documentation
 

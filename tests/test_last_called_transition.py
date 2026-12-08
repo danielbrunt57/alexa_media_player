@@ -7,10 +7,8 @@ from unittest.mock import AsyncMock, Mock
 from homeassistant.const import STATE_UNAVAILABLE
 from homeassistant.core import callback
 import pytest
-from pytest_homeassistant_custom_component.common import (
-    MockConfigEntry,
-    async_capture_events,
-)
+from pytest_homeassistant_custom_component.common import async_capture_events
+from runtime_test_helpers import install_account
 
 from custom_components.alexa_media import async_unload_entry
 from custom_components.alexa_media.activity import ActivityWorker
@@ -66,10 +64,8 @@ async def account(hass):
         "entities": {"media_player": {"PREVIOUS": previous, "CURRENT": current}},
     }
     notify = AlexaNotificationService(hass)
-    hass.data[DATA_ALEXAMEDIA] = {
-        "accounts": {EMAIL: runtime},
-        "notify_service": notify,
-    }
+    hass.data[DATA_ALEXAMEDIA] = {"notify_service": notify}
+    runtime = install_account(hass, EMAIL, runtime)
     await notify.async_setup(hass, "alexa_media", "alexa_media")
     return runtime, previous, current, notify
 
@@ -198,7 +194,7 @@ async def test_unload_suppresses_pending_dispatch(hass, account, monkeypatch):
     runtime["login_obj"].save_cookiefile = AsyncMock()
     runtime["login_obj"].close = AsyncMock()
     monkeypatch.setattr(hass.config_entries, "async_forward_entry_unload", AsyncMock())
-    entry = MockConfigEntry(data={"email": EMAIL})
+    entry = runtime.config_entry
     unloading = asyncio.create_task(async_unload_entry(hass, entry))
     await asyncio.sleep(0)
     assert runtime["last_called_unloading"]
@@ -272,10 +268,10 @@ async def test_unload_cancels_active_history_request(hass, account, monkeypatch)
     runtime["login_obj"].save_cookiefile = AsyncMock()
     runtime["login_obj"].close = AsyncMock()
     monkeypatch.setattr(hass.config_entries, "async_forward_entry_unload", AsyncMock())
-    worker.hint("echo", "test")
+    worker.hint("echo", "test-profile", "test")
     await asyncio.wait_for(started.wait(), 2)
 
-    assert await async_unload_entry(hass, MockConfigEntry(data={"email": EMAIL}))
+    assert await async_unload_entry(hass, runtime.config_entry)
     assert worker.task.cancelled()
     assert not runtime["last_called_api_lock"].locked()
     publish_records.assert_not_awaited()

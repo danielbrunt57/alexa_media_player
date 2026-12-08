@@ -9,8 +9,8 @@ from homeassistant.core import HomeAssistant
 from homeassistant.helpers.dispatcher import async_dispatcher_send
 
 from .activity import history_request, timestamp_ms, valid_summary
-from .const import DATA_ALEXAMEDIA, DOMAIN
-from .helpers import is_http2_enabled, last_called_player
+from .const import DOMAIN
+from .helpers import get_account_or_none, is_http2_enabled, last_called_player
 from .notify import async_refresh_notify_targets
 
 _LOGGER = logging.getLogger(__name__)
@@ -43,9 +43,8 @@ async def publish_last_called(
     """Publish one account transition after writing its media-player states."""
 
     def account_is_live():
-        accounts = hass.data.get(DATA_ALEXAMEDIA, {}).get("accounts", {})
         return (
-            accounts.get(email) is account
+            get_account_or_none(hass, email, getattr(login_obj, "url", None)) is account
             and account.get("login_obj", login_obj) is login_obj
             and not account.get("last_called_unloading")
         )
@@ -125,7 +124,7 @@ async def publish_last_called(
         async_dispatcher_send(hass, signal, {"last_called_change": dict(payload)})
 
         # The polling fallback still refreshes playback on every ready player.
-        if not is_http2_enabled(hass, email):
+        if not is_http2_enabled(hass, email, getattr(login_obj, "url", None)):
             for player in players:
                 if player.last_called_ready:
                     player.async_schedule_update_ha_state(force_refresh=True)
@@ -133,7 +132,7 @@ async def publish_last_called(
 
 async def refresh_last_called(hass, login_obj, email, last_called=None, force=False):
     """Read historical Last Called directly, without consuming activity hints."""
-    account = hass.data.get(DATA_ALEXAMEDIA, {}).get("accounts", {}).get(email)
+    account = get_account_or_none(hass, email, getattr(login_obj, "url", None))
     if account is None or account.get("last_called_unloading"):
         return
     if last_called is None:

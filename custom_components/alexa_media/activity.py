@@ -143,7 +143,7 @@ class ActivityWorker:
         self.account = account
         self.login = login
         self.publish = publish
-        self.pending: dict[str, int] = {}
+        self.pending: dict[tuple[str, str], int] = {}
         self.watermarks: dict[str, int] = account.setdefault("activity_watermarks", {})
         self.email = hide_email(login.email)
         self.stopped = False
@@ -181,11 +181,13 @@ class ActivityWorker:
         previous = self.volumes.get(serial)
         equalizer = self.equalizers.get(serial)
         if previous is None:
-            self.hint(serial, "first volume")
+            self.hint(serial, payload.get("destinationUserId"), "first volume")
         elif _same_push_settings(previous[0], settings):
-            self.hint(serial, "repeated volume")
+            self.hint(serial, payload.get("destinationUserId"), "repeated volume")
         elif equalizer and now - equalizer[1] < LAST_CALLED_COALESCE_WINDOW_MS:
-            self.hint(serial, "volume after equalizer")
+            self.hint(
+                serial, payload.get("destinationUserId"), "volume after equalizer"
+            )
         else:
             _LOGGER.debug("%s: Activity hint rejected: isolated volume", self.email)
         self.volumes[serial] = (settings, now)
@@ -199,21 +201,26 @@ class ActivityWorker:
         previous = self.equalizers.get(serial)
         volume = self.volumes.get(serial)
         if previous is None:
-            self.hint(serial, "first equalizer")
+            self.hint(serial, payload.get("destinationUserId"), "first equalizer")
         elif _same_push_settings(previous[0], settings):
-            self.hint(serial, "repeated equalizer")
+            self.hint(serial, payload.get("destinationUserId"), "repeated equalizer")
         elif volume and now - volume[1] < LAST_CALLED_COALESCE_WINDOW_MS:
-            self.hint(serial, "equalizer after volume")
+            self.hint(
+                serial, payload.get("destinationUserId"), "equalizer after volume"
+            )
         else:
             _LOGGER.debug("%s: Activity hint rejected: isolated equalizer", self.email)
         self.equalizers[serial] = (settings, now)
 
-    def hint(self, serial: str, reason: str) -> None:
-        """Queue a device entry using local push receipt time."""
+    def hint(self, serial: str, customer: str | None, reason: str) -> None:
+        """Queue a device/profile entry using local push receipt time."""
         if self.stopped or self.account.get("last_called_unloading"):
             _LOGGER.debug("%s: Activity hint rejected: worker stopping", self.email)
             return
-        self.pending.setdefault(serial, int(time.time() * 1000))
+        if not isinstance(customer, str) or not customer:
+            _LOGGER.debug("%s: Activity hint rejected: missing profile", self.email)
+            return
+        self.pending.setdefault((serial, customer), int(time.time() * 1000))
         _LOGGER.debug(
             "%s: Activity hint accepted (%s): pending=%d oldest_ms=%d newest_ms=%d",
             self.email,
@@ -237,9 +244,10 @@ class ActivityWorker:
             key=lambda item: timestamp_ms(item.get("creationTimestamp")),
         ):
             serial = record.get("deviceSerialNumber")
-            if not isinstance(serial, str):
+            customer = record.get("customerId")
+            if not isinstance(serial, str) or not isinstance(customer, str):
                 continue
-            hint_at = unresolved.get(serial)
+            hint_at = unresolved.get((serial, customer))
             if hint_at is None:
                 continue
             ts = timestamp_ms(record.get("creationTimestamp"))
@@ -258,7 +266,7 @@ class ActivityWorker:
             ):
                 continue
             self.watermarks[serial] = ts
-            keys.add(serial)
+            keys.add((serial, customer))
             matched.append(
                 {
                     "serial": serial,
@@ -311,7 +319,7 @@ class ActivityWorker:
         finally:
             _LOGGER.debug("%s: Activity worker stopped", self.email)
 
-    async def probe(self, unresolved: dict[str, int]) -> str:
+    async def probe(self, unresolved: dict[tuple[str, str], int]) -> str:
         """Retry a burst within a fixed budget, including throttled attempts."""
         for attempt in range(LAST_CALLED_RETRY_LIMIT + 1):
             start = max(0, min(unresolved.values()) - LAST_CALLED_LOOKBACK_MS)
