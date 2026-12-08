@@ -369,7 +369,8 @@ async def test_last_called_waits_for_all_accounts_and_shares_running_refresh(
             ):
                 assert await async_unload_entry(hass, accounts[EMAIL].config_entry)
             assert shared.cancelled()
-            assert accounts[EMAIL].config_entry.runtime_data is None
+            assert accounts[EMAIL]["last_called_unloading"]
+            assert accounts[EMAIL].get("service_update_last_called_task") is None
         else:
             release[EMAIL].set()
             await shared
