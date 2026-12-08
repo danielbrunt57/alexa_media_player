@@ -34,6 +34,23 @@ _HINT_TOLERANCE_MS = 10_000
 _INITIAL_WATERMARK_MS = 30_000
 
 
+class _RawPushLogFilter(logging.Filter):
+    """Suppress library messages containing unparsed push chunks or bodies."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        # Chunks can split an identifier across records. AMP logs parsed,
+        # obfuscated directives separately.
+        return record.msg not in ("Received raw message: %s", "HTTP2 login error: %s")
+
+
+_RAW_PUSH_LOG_FILTER = _RawPushLogFilter()
+
+
+def protect_push_logs() -> None:
+    """Keep raw AlexaPy push payloads out of debug logs."""
+    logging.getLogger("alexapy.alexahttp2").addFilter(_RAW_PUSH_LOG_FILTER)
+
+
 def valid_summary(summary: object) -> bool:
     """Return True if summary looks like a real spoken utterance."""
     if not isinstance(summary, str):

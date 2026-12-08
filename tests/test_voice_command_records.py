@@ -1,6 +1,7 @@
 """Regressions for account-wide Alexa voice activity and Last Called."""
 
 import asyncio
+import logging
 import time
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, Mock
@@ -815,3 +816,18 @@ async def test_customer_hints_retire_individually_and_logs_mask_both_ids(
         assert sanitize(second_record)["customerId"] != second_customer
     assert push["destinationUserId"] == second_customer
     assert second_record["customerId"] == second_customer
+
+
+def test_alexapy_http2_logger_does_not_log_raw_push_chunks(caplog, monkeypatch):
+    """Transport chunks cannot be safely masked until a directive is parsed."""
+    logger = logging.getLogger("alexapy.alexahttp2")
+    monkeypatch.setattr(logger, "filters", list(logger.filters))
+    activity.protect_push_logs()
+    with caplog.at_level("DEBUG", logger=logger.name):
+        logger.debug("Received raw message: %s", '{"destinationUserId":"FIRST')
+        logger.debug("Received raw message: %s", 'SECOND"}')
+        logger.debug("HTTP2 login error: %s", '{"customerId":"THIRD"}')
+        logger.debug("HTTP2 directives stream accepted (status=%s)", 200)
+    assert [record.getMessage() for record in caplog.records] == [
+        "HTTP2 directives stream accepted (status=200)"
+    ]

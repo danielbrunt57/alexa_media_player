@@ -53,7 +53,7 @@ from homeassistant.util import dt, slugify
 import voluptuous as vol
 
 from .account_auth import publish_authentication
-from .activity import ActivityWorker, network_allowed
+from .activity import ActivityWorker, network_allowed, protect_push_logs
 from .alexa_entity import (
     _RETAINED_SAMPLE_TTL,
     AlexaEntityData,
@@ -362,6 +362,7 @@ def _entity_backed_serials(account: dict) -> set[str]:
 
 async def async_setup(hass, config):
     """Set up the Alexa domain."""
+    protect_push_logs()
     # Initialize metrics
     hass.data.setdefault(DOMAIN, {})
     hass.data[DOMAIN]["metrics"] = AlexaMetrics(hass)
