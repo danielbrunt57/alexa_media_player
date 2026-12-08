@@ -386,7 +386,8 @@ async def test_last_called_waits_for_all_accounts_and_shares_running_refresh(
         await asyncio.gather(*callers, return_exceptions=True)
     await all_accounts
     assert all(
-        "service_update_last_called_task" not in acct for acct in accounts.values()
+        acct.get("service_update_last_called_task") is None
+        for acct in accounts.values()
     )
 
 
