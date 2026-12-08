@@ -249,7 +249,7 @@ async def test_unhinted_sonos_cannot_match_echo_arbitration(runtime):
 
 @pytest.mark.asyncio
 async def test_delayed_activity_duplicates_and_successive_same_device(runtime):
-    """Retry a late page, emit all new commands in order and keep Late Last Called monotonic."""
+    """Pick the newest command within a page, then apply a later selection."""
     worker = runtime.worker
     older = record(ECHO, NOW - 9_000, "late")
     first = record(SONOS, NOW, "first")
@@ -258,10 +258,11 @@ async def test_delayed_activity_duplicates_and_successive_same_device(runtime):
     queue(worker, SONOS, NOW)
     await worker.task
     assert runtime.history.await_count == 2
+    assert runtime.account["last_called"]["timestamp"] == NOW + 100
     queue(worker, ECHO, NOW + 200)
     await worker.task
     assert [item["summary"] for item in voice(runtime)] == ["first", "second", "late"]
-    assert runtime.account["last_called"]["timestamp"] == NOW + 100
+    assert runtime.account["last_called"]["timestamp"] == NOW - 9_000
 
 
 @pytest.mark.parametrize(
@@ -476,7 +477,7 @@ async def test_forced_and_automatic_history_paths_with_pending_hint(
     for _ in range(2):
         await refresh_last_called(runtime.hass, runtime.login, EMAIL)
     queue(worker, SONOS, NOW)
-    await refresh_last_called(runtime.hass, runtime.login, EMAIL, force=True)
+    await refresh_last_called(runtime.hass, runtime.login, EMAIL)
     runtime.history.assert_not_awaited()
     assert worker.pending == [activity.ActivityHint(SONOS, CUSTOMER, NOW)]
     assert runtime.account["last_called"]["serialNumber"] == SONOS
@@ -495,6 +496,43 @@ async def test_forced_and_automatic_history_paths_with_pending_hint(
         for call in direct.await_args_list
     )
     assert [item["summary"] for item in voice(runtime)] == ["still eligible", "latest"]
+
+
+async def test_manual_and_push_selections_apply_in_publication_order(
+    runtime, monkeypatch
+):
+    """Each producer can select a previously used device or an older record."""
+    direct = AsyncMock(
+        side_effect=[
+            {"serialNumber": ECHO, "timestamp": NOW, "summary": "first"},
+            {"serialNumber": "THIRD", "timestamp": NOW - 1, "summary": "fourth"},
+        ]
+    )
+    monkeypatch.setattr(activity.AlexaAPI, "get_last_device_serial", direct)
+    runtime.history.side_effect = [
+        [record(SONOS, NOW + 1, "second")],
+        [record(ECHO, NOW, "third")],
+    ]
+    worker = runtime.worker
+
+    await refresh_last_called(runtime.hass, runtime.login, EMAIL)
+    assert runtime.account["last_called"]["serialNumber"] == ECHO
+    assert not worker.watermarks
+
+    queue(worker, SONOS, NOW + 1)
+    await worker.task
+    assert runtime.account["last_called"]["serialNumber"] == SONOS
+
+    queue(worker, ECHO, NOW + 2)
+    await worker.task
+    assert runtime.account["last_called"]["serialNumber"] == ECHO
+    assert runtime.account["last_called"]["summary"] == "third"
+
+    await refresh_last_called(runtime.hass, runtime.login, EMAIL)
+    assert runtime.account["last_called"]["serialNumber"] == "THIRD"
+    assert runtime.account["last_called"]["timestamp"] == NOW - 1
+    assert [event["summary"] for event in voice(runtime)] == ["second", "third"]
+    assert not worker.pending
 
 
 @pytest.mark.asyncio
@@ -545,7 +583,7 @@ async def test_probe_waiting_for_account_lock_respects_force_429(runtime, monkey
     )
     monkeypatch.setattr(activity.AlexaAPI, "get_last_device_serial", read_direct)
     forced = asyncio.create_task(
-        refresh_last_called(runtime.hass, runtime.login, EMAIL, force=True)
+        refresh_last_called(runtime.hass, runtime.login, EMAIL)
     )
     try:
         await asyncio.wait_for(started.wait(), 2)

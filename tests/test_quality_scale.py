@@ -152,7 +152,7 @@ async def test_async_setup_registers_services_once():
         new_callable=AsyncMock,
     ) as refresh:
         await callbacks["update_last_called"](login)
-    refresh.assert_awaited_once_with(hass, login, EMAIL, force=True)
+    refresh.assert_awaited_once_with(hass, login, EMAIL)
     schedule = MagicMock()
     other_schedule = MagicMock()
     install_account(hass, EMAIL, {"schedule_notifications_refresh": schedule})
@@ -392,8 +392,8 @@ async def test_last_called_waits_for_all_accounts_and_shares_running_refresh(
 
 
 @pytest.mark.asyncio
-async def test_forced_last_called_dispatches_unchanged_payload():
-    """Only the explicit refresh bypasses the probe and redispatches cached history."""
+async def test_direct_last_called_dispatches_unchanged_payload():
+    """Direct refresh reads and dispatches the returned history independently."""
     payload = {
         "serialNumber": "echo",
         "timestamp": 1700000000000,
@@ -422,7 +422,7 @@ async def test_forced_last_called_dispatches_unchanged_payload():
             "custom_components.alexa_media.last_called.async_dispatcher_send"
         ) as dispatch,
     ):
-        await refresh_last_called(hass, login, EMAIL, force=True)
+        await refresh_last_called(hass, login, EMAIL)
         read.assert_awaited_once_with(login)
         dispatch.assert_called_once()
         assert dispatch.call_args.args[2] == {"last_called_change": payload}
@@ -435,12 +435,12 @@ async def test_forced_last_called_dispatches_unchanged_payload():
                 "activity_backoff_until": time.monotonic() + 30.0,
             }
         )
-        await refresh_last_called(hass, login, EMAIL, force=True)
+        await refresh_last_called(hass, login, EMAIL)
         read.assert_not_awaited()
 
         account["activity_backoff_until"] = 0.0
         read.side_effect = AlexapyTooManyRequestsError
-        await refresh_last_called(hass, login, EMAIL, force=True)
+        await refresh_last_called(hass, login, EMAIL)
         read.assert_awaited_once_with(login)
         dispatch.assert_not_called()
         assert account["last_called"] == payload
@@ -490,7 +490,7 @@ async def test_forced_service_shares_429_backoff_until_deadline(
     }
 
     async def refresh(login):
-        await refresh_last_called(hass, login, login.email, force=True)
+        await refresh_last_called(hass, login, login.email)
 
     services = AlexaMediaServices(hass, functions={"update_last_called": refresh})
     call = MagicMock(data={"email": [EMAIL]})
@@ -535,8 +535,8 @@ async def test_forced_service_shares_429_backoff_until_deadline(
 
 
 @pytest.mark.asyncio
-async def test_forced_last_called_redispatches_newer_cached_payload():
-    """A stale direct read cannot replace a newer result already published."""
+async def test_direct_last_called_applies_older_history_payload():
+    """Apply the direct history result regardless of the previously selected timestamp."""
     payload = {
         "serialNumber": "newer-echo",
         "timestamp": 1700000001000,
@@ -566,13 +566,13 @@ async def test_forced_last_called_redispatches_newer_cached_payload():
             "custom_components.alexa_media.last_called.async_dispatcher_send"
         ) as dispatch,
     ):
-        await refresh_last_called(hass, login, EMAIL, force=True)
+        await refresh_last_called(hass, login, EMAIL)
 
     read.assert_awaited_once_with(login)
-    assert account["last_called"] == payload
+    assert account["last_called"] == {**stale, "timestamp": cutoff}
     assert account["activity_floor"] == cutoff
     dispatch.assert_called_once()
-    assert dispatch.call_args.args[2] == {"last_called_change": payload}
+    assert dispatch.call_args.args[2] == {"last_called_change": account["last_called"]}
 
 
 @pytest.mark.asyncio

@@ -40,7 +40,6 @@ async def publish_last_called(
     hass: HomeAssistant,
     email: str,
     last_called: dict,
-    force: bool = False,
     *,
     account: dict,
     login_obj,
@@ -66,41 +65,13 @@ async def publish_last_called(
         if not account_is_live():
             return
 
-        prev = account.get("last_called") or {}
-        prev_ts = prev.get("timestamp") or 0
-        if ts < prev_ts:
-            if force:
-                async_dispatcher_send(
-                    hass,
-                    f"{DOMAIN}_{hide_email(email)}"[:32],
-                    {"last_called_change": dict(prev)},
-                )
-            return
-
         players = tuple(
             player
             for player in account.get("entities", {}).get("media_player", {}).values()
             if player is not None and player.last_called_ready
         )
         winner = last_called_player(players, serial)
-        seen_serials = (
-            account.get("last_called_serials_at_timestamp", {prev.get("serialNumber")})
-            if ts == prev_ts
-            else set()
-        )
-        signal = f"{DOMAIN}_{hide_email(email)}"[0:32]
-        if serial in seen_serials or (
-            winner is not None
-            and any(
-                last_called_player(players, seen) is winner for seen in seen_serials
-            )
-        ):
-            if force:
-                async_dispatcher_send(hass, signal, {"last_called_change": dict(prev)})
-            return
-
         account["last_called"] = payload
-        account["last_called_serials_at_timestamp"] = seen_serials | {serial}
         changed = [
             player
             for player in players
@@ -114,7 +85,7 @@ async def publish_last_called(
 
         if not account_is_live():
             return
-        if winner is not None and winner.last_called_ready:
+        if changed and winner is not None and winner.last_called_ready:
             hass.bus.async_fire(
                 "alexa_media_last_called_event",
                 {
@@ -126,16 +97,22 @@ async def publish_last_called(
                     "entity_id": winner.entity_id,
                 },
             )
-        async_dispatcher_send(hass, signal, {"last_called_change": dict(payload)})
+        async_dispatcher_send(
+            hass,
+            f"{DOMAIN}_{hide_email(email)}"[:32],
+            {"last_called_change": dict(payload)},
+        )
 
         # The polling fallback still refreshes playback on every ready player.
-        if not is_http2_enabled(hass, email, getattr(login_obj, "url", None)):
+        if changed and not is_http2_enabled(
+            hass, email, getattr(login_obj, "url", None)
+        ):
             for player in players:
                 if player.last_called_ready:
                     player.async_schedule_update_ha_state(force_refresh=True)
 
 
-async def refresh_last_called(hass, login_obj, email, last_called=None, force=False):
+async def refresh_last_called(hass, login_obj, email, last_called=None):
     """Read historical Last Called directly, without consuming activity hints."""
     account = get_account_or_none(hass, email, getattr(login_obj, "url", None))
     if account is None or account.get("last_called_unloading"):
@@ -157,7 +134,7 @@ async def refresh_last_called(hass, login_obj, email, last_called=None, force=Fa
     ):
         return
     await publish_last_called(
-        hass, email, last_called, force, account=account, login_obj=login_obj
+        hass, email, last_called, account=account, login_obj=login_obj
     )
 
 

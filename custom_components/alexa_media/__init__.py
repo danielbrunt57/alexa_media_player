@@ -373,7 +373,7 @@ async def async_setup(hass, config):
 
         async def _service_update_last_called(login_obj):
             """Update last_called for the account behind a login object."""
-            await refresh_last_called(hass, login_obj, login_obj.email, force=True)
+            await refresh_last_called(hass, login_obj, login_obj.email)
 
         def _service_schedule_notifications_refresh(
             hass, email, device_serial=None, reason=""

@@ -70,14 +70,18 @@ async def account(hass):
     return runtime, previous, current, notify
 
 
-async def publish(hass, account, serial, timestamp, **kwargs):
+async def publish(hass, account, serial, timestamp, response=None):
     """Exercise the production update path with a supplied history result."""
     await refresh_last_called(
         hass,
         account["login_obj"],
         EMAIL,
-        {"serialNumber": serial, "timestamp": timestamp, "summary": "lights on"},
-        **kwargs,
+        {
+            "serialNumber": serial,
+            "timestamp": timestamp,
+            "summary": "lights on",
+            "response": response,
+        },
     )
 
 
@@ -143,36 +147,27 @@ async def test_state_writes_precede_notify_registration_and_event(
             )
 
 
-async def test_alias_and_timestamp_deduplication(hass, account, monkeypatch):
-    """Keep aliases selected on repeats and accept a different player at an equal time."""
-    runtime, previous, current, notify = account
+async def test_last_called_applies_each_selection_in_arrival_order(hass, account):
+    """An alias repeat is quiet and older or corrected results still apply."""
+    runtime, previous, current, _ = account
     events = async_capture_events(hass, EVENT)
-    refresh = AsyncMock(wraps=notify.async_register_services)
-    monkeypatch.setattr(notify, "async_register_services", refresh)
 
-    await publish(hass, runtime, "APP_CURRENT", TIMESTAMP)
-    for player in (previous, current):
-        player.async_write_ha_state.reset_mock()
-    await publish(hass, runtime, "APP_CURRENT", TIMESTAMP, force=True)
-    await publish(hass, runtime, "CURRENT", TIMESTAMP)
-    await hass.async_block_till_done()
-
-    for player in (previous, current):
-        player.async_write_ha_state.assert_not_called()
-    refresh.assert_awaited_once()
-    assert len(events) == 1
-    assert events[0].data["entity_id"] == current.entity_id
-    assert events[0].data["last_called"] == "CURRENT"
-    assert hass.states.get(current.entity_id).attributes["last_called"] is True
-
+    await publish(hass, runtime, "APP_CURRENT", TIMESTAMP, "original")
+    await publish(hass, runtime, "CURRENT", TIMESTAMP, "original")
     await publish(hass, runtime, "PREVIOUS", TIMESTAMP)
-    await publish(hass, runtime, "APP_CURRENT", TIMESTAMP)
-    await publish(hass, runtime, "CURRENT", TIMESTAMP - 1, force=True)
+    await publish(hass, runtime, "CURRENT", TIMESTAMP - 1, "earlier activity")
+    await publish(hass, runtime, "APP_CURRENT", TIMESTAMP - 1, "corrected")
     await hass.async_block_till_done()
-    assert [event.data["last_called"] for event in events] == ["CURRENT", "PREVIOUS"]
-    assert hass.states.get(current.entity_id).attributes["last_called"] is False
-    assert hass.states.get(previous.entity_id).attributes["last_called"] is True
-    assert refresh.await_count == 2
+
+    assert [event.data["last_called"] for event in events] == [
+        "CURRENT",
+        "PREVIOUS",
+        "CURRENT",
+        "CURRENT",
+    ]
+    assert hass.states.get(current.entity_id).attributes["last_called"] is True
+    assert hass.states.get(previous.entity_id).attributes["last_called"] is False
+    assert runtime["last_called"]["response"] == "corrected"
 
 
 async def test_unload_suppresses_pending_dispatch(hass, account, monkeypatch):
