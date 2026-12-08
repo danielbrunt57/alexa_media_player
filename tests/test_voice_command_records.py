@@ -242,7 +242,7 @@ async def test_unhinted_sonos_cannot_match_echo_arbitration(runtime):
     await worker.task
     assert runtime.history.await_count == 3
     assert not voice(runtime)
-    assert "last_called" not in runtime.account
+    assert runtime.account.get("last_called") is None
 
 
 @pytest.mark.asyncio
@@ -318,7 +318,7 @@ async def test_false_hint_is_exhausted_and_next_burst_has_its_own_window(runtime
     assert not worker.pending
     assert runtime.history.await_count == 3
     assert not voice(runtime)
-    assert "last_called" not in runtime.account
+    assert runtime.account.get("last_called") is None
 
     later = NOW + 600_000
     runtime.history.return_value = [record(SONOS, later, "new")]

@@ -320,7 +320,6 @@ async def test_last_called_waits_for_all_accounts_and_shares_running_refresh(
     accounts = {
         email: {
             "login_obj": MagicMock(email=email),
-            "config_entry": MagicMock(state=ConfigEntryState.LOADED),
         }
         for email in started
     }
@@ -404,9 +403,9 @@ async def test_forced_last_called_dispatches_unchanged_payload():
         "last_called_api_lock": lock,
     }
     hass = MagicMock(data={DATA_ALEXAMEDIA: {}})
-    account = install_account(hass, EMAIL, account)
     login = MagicMock(close_requested=False, status={"login_successful": True})
     login.session.closed = False
+    account = install_account(hass, EMAIL, {**account, "login_obj": login})
 
     async def read_history(login_obj):
         assert lock.locked()
@@ -429,8 +428,10 @@ async def test_forced_last_called_dispatches_unchanged_payload():
         read.reset_mock(side_effect=True)
         dispatch.reset_mock()
         account.update(
-            activity_429_backoff=30.0,
-            activity_backoff_until=time.monotonic() + 30.0,
+            {
+                "activity_429_backoff": 30.0,
+                "activity_backoff_until": time.monotonic() + 30.0,
+            }
         )
         await refresh_last_called(hass, login, EMAIL, force=True)
         read.assert_not_awaited()
@@ -546,9 +547,9 @@ async def test_forced_last_called_redispatches_newer_cached_payload():
         "activity_floor": cutoff,
     }
     hass = MagicMock(data={DATA_ALEXAMEDIA: {}})
-    account = install_account(hass, EMAIL, account)
     login = MagicMock(close_requested=False, status={"login_successful": True})
     login.session.closed = False
+    account = install_account(hass, EMAIL, {**account, "login_obj": login})
     stale = {
         "serialNumber": "older-echo",
         "timestamp": "1700000000",
