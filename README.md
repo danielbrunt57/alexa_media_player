@@ -95,29 +95,33 @@ A new transition writes player states, refreshes notify targets, and fires
 the public Last Called event. Alias changes can reconcile cached states and
 notify targets without replaying that event.
 
-Qualifying volume and equalizer pushes create pending entries keyed by device
-serial and destination customer within the account. A first or unchanged
-volume push can qualify without an equalizer push. AMP uses local receipt time, as alexa-remote2 8.1.1
-does, and fetches one shared account history page per attempt.
+AMP uses the alexa-remote2 8.1.1 activity queue. A first or unchanged volume
+or EQ push qualifies, as does a push received less than two seconds after the
+other type on the same device. Hints use local receipt time. A distinct hint
+restarts the four-second debounce. The same device/profile hint is coalesced
+while that timer is armed.
 
-A meaningful record can resolve an entry if its serial and RVH customer ID
-match the push, its timestamp is within the reference implementation's
-10-second tolerance, and it is newer than that device's activity watermark.
-The initial watermark is 30 seconds before the page is processed. A page can
-resolve several entries. AMP publishes the matches immediately, retries only
-unresolved entries within its existing three-attempt budget, and keeps hints
-that arrive during the read or publication for a later snapshot.
+AMP reads one shared history page per probe, starting 60 seconds before the
+oldest hint. It matches the live queue, including hints received during a read,
+by device serial and customer ID. A record must be at most ten seconds older
+than the hint and newer than the device watermark, which initially starts 30
+seconds before the page is processed. A non-wake match advances the watermark
+and retires its hint. An unresolved queue retries four seconds after the page
+completes. The shared miss counter resets on a match and clears the queue on
+the third ordinary miss or sixth wake-only miss.
 
 AlexaPy 1.40.1 supplies the RVH customer ID and masks both customer identifiers
-in debug payloads. A record missing its customer ID cannot resolve a push hint.
-An unhinted Sonos or other device cannot resolve an Echo hint, even during
-cross-device arbitration.
-Independent explicit refresh can still retrieve Last Called from history.
+in debug payloads. A missing customer ID cannot match a push hint. The HA
+consumer filters arbitration, wake-only records, ASR timeouts, and empty or
+punctuation-only summaries before publishing Voice Command and Last Called.
+Startup and polling retain the direct historical lookup.
 
-AMP filters device arbitration, wake-word-only records, timeouts and empty or
-punctuation-only transcripts from automatic activity. A meaningful normalized
-Alexa+ transcript can qualify. Startup and polling retain AlexaPy's historical
-lookup and do not emit historical Voice Command events.
+These rules have the same limits as NR. A non-wake record can retire a hint
+even if HA filters the record. A second command that shares a retired hint can
+remain unseen until a later push, and a device without its own hint cannot
+match another device's. A physical volume or EQ adjustment can qualify and
+spend the miss budget without producing a command record. Explicit refresh can
+read history independently when it is already available.
 
 ### Troubleshooting missing voice activity
 

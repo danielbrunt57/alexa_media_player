@@ -8,12 +8,17 @@ from alexapy.errors import AlexapyTooManyRequestsError
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.dispatcher import async_dispatcher_send
 
-from .activity import history_request, timestamp_ms, valid_summary
+from .activity import history_request, timestamp_ms
 from .const import DOMAIN
 from .helpers import get_account_or_none, is_http2_enabled, last_called_player
 from .notify import async_refresh_notify_targets
 
 _LOGGER = logging.getLogger(__name__)
+
+
+def valid_summary(summary: object) -> bool:
+    """Return true for a normalized transcript containing command text."""
+    return isinstance(summary, str) and any(ch.isalnum() for ch in summary)
 
 
 def is_dnd_voice_toggle(last_called: dict) -> bool:
@@ -156,10 +161,41 @@ async def refresh_last_called(hass, login_obj, email, last_called=None, force=Fa
     )
 
 
-async def publish_activity(hass, account, login, found, update_dnd_state):
-    """Publish matched commands and consider the newest for Last Called."""
+async def publish_activity(hass, account, login, records, update_dnd_state):
+    """Filter acquired records and publish only eligible HA voice commands."""
     if account.get("last_called_unloading") or account.get("login_obj") is not login:
         return None
+    found = []
+    seen = set()
+    for record in records:
+        serial = record.get("deviceSerialNumber")
+        timestamp = timestamp_ms(record.get("creationTimestamp"))
+        description = record.get("description")
+        summary = description.get("summary") if isinstance(description, dict) else None
+        if (
+            not isinstance(serial, str)
+            or not serial
+            or timestamp <= 0
+            or not valid_summary(summary)
+            or record.get("utteranceType")
+            in ("DEVICE_ARBITRATION", "ASR_TIMEOUT", "WAKE_WORD_ONLY")
+        ):
+            continue
+        key = (serial, timestamp)
+        if key in seen:
+            continue
+        seen.add(key)
+        found.append(
+            {
+                "serial": serial,
+                "timestamp": timestamp,
+                "summary": summary.strip(),
+                "response": str(record.get("alexaResponse") or "").strip() or None,
+            }
+        )
+    if not found:
+        return None
+    found.sort(key=lambda voice: voice["timestamp"])
     players = tuple(
         player
         for player in account.get("entities", {}).get("media_player", {}).values()

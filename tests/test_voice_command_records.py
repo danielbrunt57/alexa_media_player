@@ -1,4 +1,4 @@
-"""Regressions for account-wide Alexa voice activity and Last Called."""
+"""Regressions for Alexa push acquisition and Last Called publication."""
 
 import asyncio
 import logging
@@ -32,6 +32,7 @@ def record(serial, ts, summary, kind="GENERAL", response=None):
     """Build an AlexaPy-normalized history record."""
     return {
         "deviceSerialNumber": serial,
+        "recordKey": f"test#{ts}#type#{serial}",
         "customerId": CUSTOMER,
         "creationTimestamp": ts,
         "description": {"summary": summary},
@@ -61,7 +62,6 @@ def runtime(monkeypatch):
     monkeypatch.setattr(activity.AlexaAPI, "get_customer_history_records", history)
     monkeypatch.setattr(activity, "LAST_CALLED_DEBOUNCE_S", 0)
     monkeypatch.setattr(activity, "LAST_CALLED_RETRY_DELAY_S", 0)
-    monkeypatch.setattr(activity, "LAST_CALLED_SUCCESS_PACE_S", 0)
 
     clock = Mock(wraps=time)
     clock.time.return_value = NOW / 1000
@@ -241,7 +241,8 @@ async def test_unhinted_sonos_cannot_match_echo_arbitration(runtime):
         record(SONOS, str(NOW), "lights on", "NO_TEXT_OR_AUDIO_STORED"),
     ]
     await worker.task
-    assert runtime.history.await_count == 3
+    runtime.history.assert_awaited_once()
+    assert worker.watermarks == {ECHO: NOW + 1}
     assert not voice(runtime)
     assert runtime.account.get("last_called") is None
 
@@ -263,54 +264,45 @@ async def test_delayed_activity_duplicates_and_successive_same_device(runtime):
     assert runtime.account["last_called"]["timestamp"] == NOW + 100
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize("next_device", [None, ECHO, SONOS])
-async def test_post_publication_hint_can_precede_delayed_activity(runtime, next_device):
-    """A duplicate-only page cannot distinguish a trailing hint from a new command."""
-    worker = runtime.worker
-    first = record(ECHO, NOW, "first")
-    followup = NOW + 5_800
-    arbitration = record(ECHO, followup, "nearby device", "DEVICE_ARBITRATION")
-    last_page = [first, arbitration]
-    if next_device is not None:
-        last_page.append(record(next_device, followup + 80, "second"))
-    runtime.history.side_effect = [[first], [first], [first, arbitration], last_page]
-
-    observe(worker.observe_equalizer, ECHO, EQ, NOW - 30)
-    observe(worker.observe_volume, ECHO, SONOS_VOLUME, NOW - 20)
-    observe(worker.observe_equalizer, ECHO, EQ, NOW + 10)
-    await worker.task
-    assert runtime.history.await_count == 1
-    assert runtime.account["last_called"]["timestamp"] == NOW
-
-    observe(worker.observe_equalizer, next_device or ECHO, EQ, followup)
-    await worker.task
-
-    assert runtime.history.await_count == 4
-    assert not worker.pending
-    assert [
-        call.kwargs["start_time"] for call in runtime.history.await_args_list[1:]
-    ] == [followup - 60_000] * 3
-    assert [(event["serial"], event["summary"]) for event in voice(runtime)] == (
-        [(ECHO, "first")]
-        if next_device is None
-        else [(ECHO, "first"), (next_device, "second")]
-    )
-    assert runtime.account["last_called"]["timestamp"] == (
-        NOW if next_device is None else followup + 80
-    )
+@pytest.mark.parametrize(
+    ("kind", "summary"),
+    [
+        ("DEVICE_ARBITRATION", "nearby device"),
+        ("ASR_TIMEOUT", "timeout"),
+        ("GENERAL", ""),
+    ],
+)
+async def test_filtered_nonwake_record_retires_hint(runtime, kind, summary):
+    """A matched non-command settles acquisition before the consumer filters it."""
+    runtime.history.side_effect = [
+        [record(ECHO, NOW, summary, kind)],
+        [record(ECHO, NOW + 1, "late command")],
+    ]
+    queue(runtime.worker, ECHO, NOW)
+    await runtime.worker.task
+    runtime.history.assert_awaited_once()
+    runtime.worker.publish.assert_awaited_once()
+    assert runtime.worker.watermarks == {ECHO: NOW}
+    assert not voice(runtime)
+    assert runtime.account.get("last_called") is None
 
 
-@pytest.mark.asyncio
+async def test_wake_only_retries_without_advancing_watermark(runtime):
+    runtime.history.return_value = [record(ECHO, NOW, "wake", "WAKE_WORD_ONLY")]
+    queue(runtime.worker, ECHO, NOW)
+    await runtime.worker.task
+    assert runtime.history.await_count == 6
+    assert runtime.worker.publish.await_count == 6
+    assert not runtime.worker.watermarks or ECHO not in runtime.worker.watermarks
+    assert not voice(runtime)
+
+
 async def test_false_hint_is_exhausted_and_next_burst_has_its_own_window(runtime):
-    """Malformed, stale and non-command records cannot satisfy a burst."""
+    """Malformed and stale records cannot satisfy a hint."""
     worker = runtime.worker
     runtime.history.return_value = [
         None,
         record(ECHO, NOW - 60_001, "stale"),
-        record(ECHO, NOW, "wake", "WAKE_WORD_ONLY"),
-        record(ECHO, NOW, "timeout", "ASR_TIMEOUT"),
-        record(ECHO, NOW, "?!"),
         record(ECHO, "bad timestamp", "bad"),
         {"deviceSerialNumber": ECHO, "description": ["invalid"]},
     ]
@@ -319,7 +311,6 @@ async def test_false_hint_is_exhausted_and_next_burst_has_its_own_window(runtime
     assert not worker.pending
     assert runtime.history.await_count == 3
     assert not voice(runtime)
-    assert runtime.account.get("last_called") is None
 
     later = NOW + 600_000
     runtime.history.return_value = [record(SONOS, later, "new")]
@@ -329,76 +320,143 @@ async def test_false_hint_is_exhausted_and_next_burst_has_its_own_window(runtime
     assert [item["summary"] for item in voice(runtime)] == ["new"]
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize("during", ["request", "publication", "retry", "pacing"])
-@pytest.mark.parametrize("next_serial", [ECHO, SONOS])
-async def test_new_hints_survive_inflight_worker(
-    runtime, monkeypatch, during, next_serial
+async def test_distinct_hint_restarts_debounce_but_duplicate_does_not(
+    runtime, monkeypatch
 ):
-    """A later arrival is consumed by a subsequent probe without a lost wakeup."""
     worker = runtime.worker
-    history = runtime.history
-    next_hint = NOW + 1_000
-    first = record(SONOS, NOW, "first")
-    second = record(next_serial, next_hint, "second")
-    publish = worker.publish.side_effect
-    paused = asyncio.Event()
-    release = asyncio.Event()
-    real_sleep = asyncio.sleep
-
-    async def read(*args, **kwargs):
-        if during == "request" and history.await_count == 1:
-            paused.set()
-            await release.wait()
-        if during == "retry":
-            if history.await_count == 1:
-                return []
-            if history.await_count == 2:
-                return [first]
-            return [first, second]
-        return [first] if history.await_count == 1 else [first, second]
-
-    async def publish_and_pause(records):
-        if during == "publication" and worker.publish.await_count == 1:
-            paused.set()
-            await release.wait()
-        result = await publish(records)
-        if during == "pacing" and worker.publish.await_count == 1:
-            queue(worker, next_serial, next_hint)
-        return result
+    clock = activity.time
+    clock.monotonic.return_value = 100
+    monkeypatch.setattr(activity, "LAST_CALLED_DEBOUNCE_S", 4)
+    delays = []
 
     async def sleep(delay):
-        if delay > 0:
-            paused.set()
-            await release.wait()
-        await real_sleep(0)
+        delays.append(delay)
+        clock.monotonic.return_value += delay
+        if len(delays) == 1:
+            clock.monotonic.return_value = 103
+            queue(worker, ECHO, NOW + 3_000)
+            assert worker.deadline == 104
+            queue(worker, SONOS, NOW + 3_000)
+            assert worker.deadline == 107
+            clock.monotonic.return_value = 104
 
-    if during == "pacing":
-        monkeypatch.setattr(activity, "LAST_CALLED_SUCCESS_PACE_S", 4)
-    if during == "retry":
-        monkeypatch.setattr(activity, "LAST_CALLED_RETRY_DELAY_S", 4)
-    if during in ("retry", "pacing"):
-        monkeypatch.setattr(
-            activity, "asyncio", SimpleNamespace(sleep=sleep, Lock=asyncio.Lock)
-        )
-    history.side_effect = read
-    worker.publish.side_effect = publish_and_pause
-    queue(worker, SONOS, NOW)
+    monkeypatch.setattr(
+        activity, "asyncio", SimpleNamespace(sleep=sleep, Lock=asyncio.Lock)
+    )
+    runtime.history.return_value = [
+        record(SONOS, NOW + 3_000, "second"),
+        record(ECHO, NOW, "first"),
+    ]
+    queue(worker, ECHO, NOW)
+    await worker.task
+    assert delays == [4, 3]
+    runtime.history.assert_awaited_once()
+    assert [item["serial"] for item in voice(runtime)] == [ECHO, SONOS]
+
+
+async def test_hint_during_read_matches_current_page(runtime):
+    """A new hint sees the in-flight page and leaves no extra timer."""
+    worker = runtime.worker
+    entered = asyncio.Event()
+    release = asyncio.Event()
+
+    async def read(*args, **kwargs):
+        entered.set()
+        await release.wait()
+        return [record(SONOS, NOW + 1_000, "second"), record(ECHO, NOW, "first")]
+
+    runtime.history.side_effect = read
+    queue(worker, ECHO, NOW)
     task = worker.task
     try:
-        await asyncio.wait_for(paused.wait(), 2)
-        queue(worker, next_serial, next_hint + 100)
-        queue(worker, next_serial, next_hint)
+        await asyncio.wait_for(entered.wait(), 2)
+        queue(worker, SONOS, NOW + 1_000)
         assert worker.task is task
     finally:
         release.set()
         await task
-    assert history.await_count == (3 if during == "retry" else 2)
-    first_receipt = next_hint if during == "pacing" else next_hint + 100
-    assert history.await_args.kwargs["start_time"] == first_receipt - 60_000
-    assert [item["summary"] for item in voice(runtime)] == ["first", "second"]
-    assert [item["serial"] for item in voice(runtime)] == [SONOS, next_serial]
-    assert runtime.account["last_called"]["serialNumber"] == next_serial
+    runtime.history.assert_awaited_once()
+    assert worker.deadline is None
+    assert [item["serial"] for item in voice(runtime)] == [ECHO, SONOS]
+
+
+async def test_read_completion_owns_one_retry_deadline(runtime, monkeypatch):
+    worker = runtime.worker
+    clock = activity.time
+    clock.monotonic.return_value = 100
+    monkeypatch.setattr(activity, "LAST_CALLED_RETRY_DELAY_S", 4)
+    monkeypatch.setattr(activity, "LAST_CALLED_DEBOUNCE_S", 4)
+    delays = []
+
+    async def sleep(delay):
+        delays.append(delay)
+        clock.monotonic.return_value += delay
+
+    async def read(*args, **kwargs):
+        if runtime.history.await_count == 1:
+            clock.monotonic.return_value = 105
+            queue(worker, SONOS, NOW + 1_000)
+            assert worker.deadline == 109
+            clock.monotonic.return_value = 106
+            return [record(ECHO, NOW, "first")]
+        return [record(SONOS, NOW + 1_000, "second")]
+
+    monkeypatch.setattr(
+        activity, "asyncio", SimpleNamespace(sleep=sleep, Lock=asyncio.Lock)
+    )
+    runtime.history.side_effect = read
+    queue(worker, ECHO, NOW)
+    await worker.task
+    assert delays == [4, 4]
+    assert runtime.history.await_count == 2
+    assert [item["serial"] for item in voice(runtime)] == [ECHO, SONOS]
+
+
+async def test_hint_during_publication_is_read_next(runtime):
+    worker = runtime.worker
+    entered = asyncio.Event()
+    release = asyncio.Event()
+    publish = worker.publish.side_effect
+    runtime.history.side_effect = [
+        [record(ECHO, NOW, "first")],
+        [record(SONOS, NOW + 1_000, "second")],
+    ]
+
+    async def publish_then_pause(records):
+        if not entered.is_set():
+            entered.set()
+            await release.wait()
+        await publish(records)
+
+    worker.publish.side_effect = publish_then_pause
+    queue(worker, ECHO, NOW)
+    task = worker.task
+    try:
+        await asyncio.wait_for(entered.wait(), 2)
+        queue(worker, SONOS, NOW + 1_000)
+        assert worker.task is task
+    finally:
+        release.set()
+        await task
+    assert runtime.history.await_count == 2
+    assert [item["serial"] for item in voice(runtime)] == [ECHO, SONOS]
+
+
+async def test_match_resets_the_shared_miss_counter(runtime):
+    """The remaining hint gets the normal retry budget after another matches."""
+    runtime.history.side_effect = [
+        [],
+        [],
+        [record(ECHO, NOW, "first")],
+        [],
+        [],
+        [record(SONOS, NOW, "second")],
+    ]
+    queue(runtime.worker, ECHO, NOW)
+    queue(runtime.worker, SONOS, NOW)
+    await runtime.worker.task
+    assert runtime.history.await_count == 6
+    assert [item["serial"] for item in voice(runtime)] == [ECHO, SONOS]
 
 
 @pytest.mark.asyncio
@@ -420,7 +478,7 @@ async def test_forced_and_automatic_history_paths_with_pending_hint(
     queue(worker, SONOS, NOW)
     await refresh_last_called(runtime.hass, runtime.login, EMAIL, force=True)
     runtime.history.assert_not_awaited()
-    assert worker.pending == {(SONOS, CUSTOMER): NOW}
+    assert worker.pending == [activity.ActivityHint(SONOS, CUSTOMER, NOW)]
     assert runtime.account["last_called"]["serialNumber"] == SONOS
     assert runtime.account["last_called"]["timestamp"] == NOW + 20
     assert runtime.account["last_called"]["summary"] == "latest"
@@ -611,9 +669,7 @@ async def test_stalled_history_read_does_not_strand_later_hint(runtime, monkeypa
         if runtime.history.await_count == 1:
             entered.set()
             await blocked.wait()
-        if kwargs["start_time"] == later - 60_000:
-            return [record(ECHO, later, "after stall")]
-        return []
+        return [record(ECHO, later, "after stall")]
 
     monkeypatch.setattr(activity, "_HISTORY_REQUEST_TIMEOUT", 0.05, raising=False)
     monkeypatch.setattr(activity, "LAST_CALLED_CONN_BACKOFF_S", 0)
