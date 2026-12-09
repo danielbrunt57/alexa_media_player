@@ -90,12 +90,14 @@ event includes the selected player's `entity_id` and its existing
 The `alexa_media.update_last_called` action waits for each selected account's
 history refresh to finish. It reads directly even if a push probe is pending,
 and shares the account's API lock and rate-limit cooldown. During an active
-cooldown the action can return without a history read. A successful refresh
-applies the result returned by Amazon, including updates to the same record.
-Manual refresh and push activity each submit their own selection. AMP applies
-those selections in publication order. A state change writes player states,
-refreshes notify targets, and fires the public Last Called event. Alias changes
-can reconcile cached states and notify targets without replaying that event.
+cooldown the action can return without a history read. The action selects the
+newest eligible parent from one history page. Manual refresh and push activity
+submit independent selections. AMP advances Last Called only when the parent
+timestamp is newer than the current selection. Equal timestamps retain the
+current selection, including when a response has been revised. A state change
+writes player states, refreshes notify targets, and fires the public Last
+Called event. Alias changes can reconcile cached states and notify targets
+without replaying that event.
 
 AMP uses the alexa-remote2 8.1.1 activity queue. A first or unchanged volume
 or EQ push qualifies, as does a push received less than two seconds after the
@@ -136,8 +138,8 @@ both AMP and an independent client missed the same interaction. A later command
 appeared in Amazon history and both clients detected it without an AMP reload.
 
 A matched record newer than its device watermark can emit a Voice Command
-event. The activity watermark limits push matching for each device. It does
-not rank the selections submitted by manual refresh and push activity.
+event. That per-device watermark is independent of the parent timestamp used
+for account-wide Last Called state.
 
 ## Smart-home groups and devices
 

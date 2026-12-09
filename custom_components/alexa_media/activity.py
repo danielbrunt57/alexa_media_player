@@ -61,6 +61,16 @@ def timestamp_ms(value):
     return ts * 1000 if 0 < ts < 10_000_000_000 else ts
 
 
+def parent_timestamp(record: dict) -> int:
+    """Read the interaction timestamp, independently of its child items."""
+    key = record.get("recordKey")
+    if isinstance(key, str):
+        _, _, remainder = key.partition("#")
+        if timestamp := timestamp_ms(remainder.partition("#")[0]):
+            return timestamp
+    return timestamp_ms(record.get("creationTimestamp"))
+
+
 def _same_push_settings(previous: tuple, current: tuple) -> bool:
     """Compare JSON settings with JavaScript strict equality."""
     for before, after in zip(previous, current, strict=True):
@@ -269,7 +279,7 @@ class ActivityWorker:
     def match(self, records: list) -> list[dict]:
         """Match the live queue; retire non-wake matches after traversal."""
         oldest_first = [
-            (record, timestamp_ms(record.get("creationTimestamp")))
+            (record, parent_timestamp(record))
             for record in reversed(records)
             if isinstance(record, dict) and isinstance(record.get("recordKey"), str)
         ]

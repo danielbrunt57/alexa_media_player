@@ -147,27 +147,25 @@ async def test_state_writes_precede_notify_registration_and_event(
             )
 
 
-async def test_last_called_applies_each_selection_in_arrival_order(hass, account):
-    """An alias repeat is quiet and older or corrected results still apply."""
+async def test_last_called_advances_only_for_newer_parents(hass, account):
+    """Aliases, older records and revised response text leave the selection intact."""
     runtime, previous, current, _ = account
     events = async_capture_events(hass, EVENT)
 
     await publish(hass, runtime, "APP_CURRENT", TIMESTAMP, "original")
-    await publish(hass, runtime, "CURRENT", TIMESTAMP, "original")
+    await publish(hass, runtime, "CURRENT", TIMESTAMP, "corrected")
     await publish(hass, runtime, "PREVIOUS", TIMESTAMP)
-    await publish(hass, runtime, "CURRENT", TIMESTAMP - 1, "earlier activity")
-    await publish(hass, runtime, "APP_CURRENT", TIMESTAMP - 1, "corrected")
+    await publish(hass, runtime, "PREVIOUS", TIMESTAMP - 1)
+    assert runtime["last_called"]["response"] == "original"
+    assert hass.states.get(current.entity_id).attributes["last_called"] is True
+
+    await publish(hass, runtime, "PREVIOUS", TIMESTAMP + 1)
     await hass.async_block_till_done()
 
-    assert [event.data["last_called"] for event in events] == [
-        "CURRENT",
-        "PREVIOUS",
-        "CURRENT",
-        "CURRENT",
-    ]
-    assert hass.states.get(current.entity_id).attributes["last_called"] is True
-    assert hass.states.get(previous.entity_id).attributes["last_called"] is False
-    assert runtime["last_called"]["response"] == "corrected"
+    assert [event.data["last_called"] for event in events] == ["CURRENT", "PREVIOUS"]
+    assert hass.states.get(current.entity_id).attributes["last_called"] is False
+    assert hass.states.get(previous.entity_id).attributes["last_called"] is True
+    assert runtime["last_called"]["timestamp"] == TIMESTAMP + 1
 
 
 async def test_unload_suppresses_pending_dispatch(hass, account, monkeypatch):

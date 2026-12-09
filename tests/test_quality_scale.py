@@ -391,9 +391,20 @@ async def test_last_called_waits_for_all_accounts_and_shares_running_refresh(
     )
 
 
+def history_records(payload):
+    """Represent a direct Last Called result as a normalized history page."""
+    return [
+        {
+            "deviceSerialNumber": payload["serialNumber"],
+            "creationTimestamp": payload["timestamp"],
+            "description": {"summary": payload["summary"]},
+        }
+    ]
+
+
 @pytest.mark.asyncio
-async def test_direct_last_called_dispatches_unchanged_payload():
-    """Direct refresh reads and dispatches the returned history independently."""
+async def test_direct_last_called_reads_unchanged_payload():
+    """Direct refresh reads history independently and skips a duplicate transition."""
     payload = {
         "serialNumber": "echo",
         "timestamp": 1700000000000,
@@ -409,13 +420,13 @@ async def test_direct_last_called_dispatches_unchanged_payload():
     login.session.closed = False
     account = install_account(hass, EMAIL, {**account, "login_obj": login})
 
-    async def read_history(login_obj):
+    async def read_history(login_obj, *, max_record_size):
         assert lock.locked()
-        return payload
+        return history_records(payload)
 
     with (
         patch(
-            "custom_components.alexa_media.AlexaAPI.get_last_device_serial",
+            "custom_components.alexa_media.AlexaAPI.get_customer_history_records",
             new=AsyncMock(side_effect=read_history),
         ) as read,
         patch(
@@ -423,9 +434,8 @@ async def test_direct_last_called_dispatches_unchanged_payload():
         ) as dispatch,
     ):
         await refresh_last_called(hass, login, EMAIL)
-        read.assert_awaited_once_with(login)
-        dispatch.assert_called_once()
-        assert dispatch.call_args.args[2] == {"last_called_change": payload}
+        read.assert_awaited_once_with(login, max_record_size=10)
+        dispatch.assert_not_called()
 
         read.reset_mock(side_effect=True)
         dispatch.reset_mock()
@@ -441,7 +451,7 @@ async def test_direct_last_called_dispatches_unchanged_payload():
         account["activity_backoff_until"] = 0.0
         read.side_effect = AlexapyTooManyRequestsError
         await refresh_last_called(hass, login, EMAIL)
-        read.assert_awaited_once_with(login)
+        read.assert_awaited_once_with(login, max_record_size=10)
         dispatch.assert_not_called()
         assert account["last_called"] == payload
 
@@ -501,8 +511,14 @@ async def test_forced_service_shares_429_backoff_until_deadline(
             side_effect=[40.0, 2.0],
         ) as jitter,
         patch(
-            "custom_components.alexa_media.AlexaAPI.get_last_device_serial",
-            new=AsyncMock(side_effect=[AlexapyTooManyRequestsError, payload, payload]),
+            "custom_components.alexa_media.AlexaAPI.get_customer_history_records",
+            new=AsyncMock(
+                side_effect=[
+                    AlexapyTooManyRequestsError,
+                    history_records(payload),
+                    history_records(payload),
+                ]
+            ),
         ) as read,
         patch(
             "custom_components.alexa_media.last_called.async_dispatcher_send"
@@ -520,7 +536,7 @@ async def test_forced_service_shares_429_backoff_until_deadline(
 
         clock.monotonic.return_value = deadline - 0.001
         await services.last_call_handler(call)
-        read.assert_awaited_once_with(account["login_obj"])
+        read.assert_awaited_once_with(account["login_obj"], max_record_size=10)
         await services.last_call_handler(MagicMock(data={"email": [other_email]}))
         assert read.await_count == 2
         assert read.await_args.args == (accounts[other_email]["login_obj"],)
@@ -530,13 +546,13 @@ async def test_forced_service_shares_429_backoff_until_deadline(
         await services.last_call_handler(call)
         assert read.await_count == 3
         assert read.await_args.args == (account["login_obj"],)
-        assert account["last_called"] == payload
+        assert account["last_called"] == {**payload, "response": None}
         assert dispatch.call_count == 2
 
 
 @pytest.mark.asyncio
-async def test_direct_last_called_applies_older_history_payload():
-    """Apply the direct history result regardless of the previously selected timestamp."""
+async def test_direct_last_called_keeps_newer_parent():
+    """An older history response leaves the published parent intact."""
     payload = {
         "serialNumber": "newer-echo",
         "timestamp": 1700000001000,
@@ -559,8 +575,8 @@ async def test_direct_last_called_applies_older_history_payload():
     }
     with (
         patch(
-            "custom_components.alexa_media.AlexaAPI.get_last_device_serial",
-            new=AsyncMock(return_value=stale),
+            "custom_components.alexa_media.AlexaAPI.get_customer_history_records",
+            new=AsyncMock(return_value=history_records(stale)),
         ) as read,
         patch(
             "custom_components.alexa_media.last_called.async_dispatcher_send"
@@ -568,11 +584,10 @@ async def test_direct_last_called_applies_older_history_payload():
     ):
         await refresh_last_called(hass, login, EMAIL)
 
-    read.assert_awaited_once_with(login)
-    assert account["last_called"] == {**stale, "timestamp": cutoff}
+    read.assert_awaited_once_with(login, max_record_size=10)
+    assert account["last_called"] == payload
     assert account["activity_floor"] == cutoff
-    dispatch.assert_called_once()
-    assert dispatch.call_args.args[2] == {"last_called_change": account["last_called"]}
+    dispatch.assert_not_called()
 
 
 @pytest.mark.asyncio

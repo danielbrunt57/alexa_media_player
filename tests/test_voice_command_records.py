@@ -59,7 +59,13 @@ def runtime(monkeypatch):
         "custom_components.alexa_media.last_called.async_dispatcher_send", Mock()
     )
     history = AsyncMock(return_value=[])
-    monkeypatch.setattr(activity.AlexaAPI, "get_customer_history_records", history)
+    direct = AsyncMock(return_value=[])
+
+    async def read_history(*args, **kwargs):
+        reader = history if "start_time" in kwargs else direct
+        return await reader(*args, **kwargs)
+
+    monkeypatch.setattr(activity.AlexaAPI, "get_customer_history_records", read_history)
     monkeypatch.setattr(activity, "LAST_CALLED_DEBOUNCE_S", 0)
     monkeypatch.setattr(activity, "LAST_CALLED_RETRY_DELAY_S", 0)
 
@@ -80,6 +86,7 @@ def runtime(monkeypatch):
         history=history,
         worker=worker,
         update_dnd=update_dnd,
+        direct=direct,
     )
 
 
@@ -262,7 +269,7 @@ async def test_delayed_activity_duplicates_and_successive_same_device(runtime):
     queue(worker, ECHO, NOW + 200)
     await worker.task
     assert [item["summary"] for item in voice(runtime)] == ["first", "second", "late"]
-    assert runtime.account["last_called"]["timestamp"] == NOW - 9_000
+    assert runtime.account["last_called"]["timestamp"] == NOW + 100
 
 
 @pytest.mark.parametrize(
@@ -461,77 +468,64 @@ async def test_match_resets_the_shared_miss_counter(runtime):
 
 
 @pytest.mark.asyncio
-async def test_forced_and_automatic_history_paths_with_pending_hint(
-    runtime, monkeypatch
-):
-    """Direct reads update Last Called without consuming or reading the pending burst."""
+async def test_direct_history_leaves_pending_hint_untouched(runtime):
+    """Direct history selects the newest eligible parent without consuming hints."""
     worker = runtime.worker
-    direct = AsyncMock(
-        side_effect=[
-            {"serialNumber": ECHO, "timestamp": NOW - 10, "summary": "startup"},
-            {"serialNumber": ECHO, "timestamp": NOW, "summary": "polled"},
-            {"serialNumber": SONOS, "timestamp": NOW + 20, "summary": "latest"},
-        ]
-    )
-    monkeypatch.setattr(activity.AlexaAPI, "get_last_device_serial", direct)
-    for _ in range(2):
-        await refresh_last_called(runtime.hass, runtime.login, EMAIL)
+    newest = record(SONOS, NOW + 20, "latest")
+    newest["creationTimestamp"] = NOW - 5
+    runtime.direct.return_value = [
+        record(ECHO, NOW + 100, "timeout", "ASR_TIMEOUT"),
+        record(ECHO, NOW, "polled"),
+        newest,
+    ]
     queue(worker, SONOS, NOW)
     await refresh_last_called(runtime.hass, runtime.login, EMAIL)
+
+    runtime.direct.assert_awaited_once_with(runtime.login, max_record_size=10)
     runtime.history.assert_not_awaited()
     assert worker.pending == [activity.ActivityHint(SONOS, CUSTOMER, NOW)]
+    assert not worker.watermarks
     assert runtime.account["last_called"]["serialNumber"] == SONOS
     assert runtime.account["last_called"]["timestamp"] == NOW + 20
-    assert runtime.account["last_called"]["summary"] == "latest"
     assert not voice(runtime)
+
     runtime.history.return_value = [
-        record(ECHO, NOW, "polled"),
-        record(SONOS, NOW + 10, "still eligible"),
         record(SONOS, NOW + 20, "latest"),
+        record(SONOS, NOW + 10, "still eligible"),
     ]
     await worker.task
-    assert direct.await_count == 3
-    assert all(
-        call.args == (runtime.login,) and not call.kwargs
-        for call in direct.await_args_list
-    )
     assert [item["summary"] for item in voice(runtime)] == ["still eligible", "latest"]
 
 
-async def test_manual_and_push_selections_apply_in_publication_order(
-    runtime, monkeypatch
-):
-    """Each producer can select a previously used device or an older record."""
-    direct = AsyncMock(
-        side_effect=[
-            {"serialNumber": ECHO, "timestamp": NOW, "summary": "first"},
-            {"serialNumber": "THIRD", "timestamp": NOW - 1, "summary": "fourth"},
-        ]
-    )
-    monkeypatch.setattr(activity.AlexaAPI, "get_last_device_serial", direct)
+async def test_manual_and_push_selections_preserve_newest_parent(runtime):
+    initial = record(ECHO, NOW, "first", response="original response")
+    revised = {**initial, "alexaResponse": "revised response"}
+    runtime.direct.side_effect = [
+        [initial],
+        [revised],
+        [record("THIRD", NOW - 1, "older")],
+    ]
     runtime.history.side_effect = [
         [record(SONOS, NOW + 1, "second")],
-        [record(ECHO, NOW, "third")],
+        [record(ECHO, NOW, "late")],
     ]
     worker = runtime.worker
 
     await refresh_last_called(runtime.hass, runtime.login, EMAIL)
-    assert runtime.account["last_called"]["serialNumber"] == ECHO
+    await refresh_last_called(runtime.hass, runtime.login, EMAIL)
+    assert runtime.account["last_called"]["response"] == "original response"
     assert not worker.watermarks
+    assert not voice(runtime)
 
     queue(worker, SONOS, NOW + 1)
     await worker.task
-    assert runtime.account["last_called"]["serialNumber"] == SONOS
-
     queue(worker, ECHO, NOW + 2)
     await worker.task
-    assert runtime.account["last_called"]["serialNumber"] == ECHO
-    assert runtime.account["last_called"]["summary"] == "third"
-
     await refresh_last_called(runtime.hass, runtime.login, EMAIL)
-    assert runtime.account["last_called"]["serialNumber"] == "THIRD"
-    assert runtime.account["last_called"]["timestamp"] == NOW - 1
-    assert [event["summary"] for event in voice(runtime)] == ["second", "third"]
+
+    assert runtime.account["last_called"]["serialNumber"] == SONOS
+    assert runtime.account["last_called"]["timestamp"] == NOW + 1
+    assert [event["summary"] for event in voice(runtime)] == ["second", "late"]
     assert not worker.pending
 
 
@@ -557,6 +551,60 @@ async def test_late_near_timestamp_on_same_device_does_not_roll_back_last_called
     assert runtime.account["last_called"]["response"] == "The time is 5:00 a.m."
 
 
+async def test_response_revision_does_not_reopen_matched_parent(runtime):
+    original = record(ECHO, NOW, "time", response="The time is 2:14 AM")
+    revised = {
+        **original,
+        "creationTimestamp": NOW + 1000,
+        "alexaResponse": "The current time is 2:14 AM",
+    }
+    runtime.history.side_effect = [[original], [revised], [revised], [revised]]
+    queue(runtime.worker, ECHO, NOW)
+    await runtime.worker.task
+    queue(runtime.worker, ECHO, NOW + 1000)
+    await runtime.worker.task
+
+    assert runtime.worker.watermarks == {ECHO: NOW}
+    assert [event["response"] for event in voice(runtime)] == [
+        original["alexaResponse"]
+    ]
+    assert runtime.account["last_called"]["response"] == original["alexaResponse"]
+
+
+async def test_alexapy_preserves_child_items_with_independent_timestamps(monkeypatch):
+    """Verify the installed normalizer retains raw child fields in conversionDetails."""
+    monkeypatch.setattr(
+        activity.AlexaAPI, "find_wake_word", AsyncMock(return_value="Alexa")
+    )
+    transcript = {
+        "recordItemType": "CUSTOMER_TRANSCRIPT",
+        "timestamp": NOW + 5,
+        "transcriptText": "Alexa, what time is it?",
+    }
+    response = {
+        "recordItemType": "ALEXA_RESPONSE",
+        "timestamp": NOW + 15,
+        "transcriptText": "The current time is 2:14 AM",
+    }
+    key = f"customer#{NOW}#type#{ECHO}"
+    normalized = await activity.AlexaAPI._normalize_history_record(
+        None,
+        {
+            "recordKey": key,
+            "customerId": CUSTOMER,
+            "timestamp": NOW,
+            "voiceHistoryRecordItems": [transcript, response],
+        },
+    )
+    assert normalized["recordKey"] == key
+    assert normalized["creationTimestamp"] == NOW
+    assert normalized["conversionDetails"] == {
+        "CUSTOMER_TRANSCRIPT": [transcript],
+        "ALEXA_RESPONSE": [response],
+    }
+    assert normalized["alexaResponse"] == response["transcriptText"]
+
+
 @pytest.mark.asyncio
 async def test_probe_waiting_for_account_lock_respects_force_429(runtime, monkeypatch):
     """The throttle deadline becomes visible before a waiting probe can read."""
@@ -571,7 +619,7 @@ async def test_probe_waiting_for_account_lock_respects_force_429(runtime, monkey
             await release_backoff.wait()
         await real_sleep(0)
 
-    async def read_direct(*args):
+    async def read_direct(*args, **kwargs):
         started.set()
         await release.wait()
         raise AlexapyTooManyRequestsError
@@ -581,7 +629,7 @@ async def test_probe_waiting_for_account_lock_respects_force_429(runtime, monkey
     monkeypatch.setattr(
         activity, "asyncio", SimpleNamespace(sleep=sleep, Lock=asyncio.Lock)
     )
-    monkeypatch.setattr(activity.AlexaAPI, "get_last_device_serial", read_direct)
+    runtime.direct.side_effect = read_direct
     forced = asyncio.create_task(
         refresh_last_called(runtime.hass, runtime.login, EMAIL)
     )
@@ -647,7 +695,7 @@ async def test_connection_failure_preserves_state_and_later_read_recovers(
 async def test_alexapy_one_page_defaults_and_normalizes_alexa_plus(
     runtime, monkeypatch
 ):
-    """Exercise AlexaPy 1.40.0's pagination boundary and transcript normalization."""
+    """Exercise AlexaPy 1.40.1's pagination boundary and transcript normalization."""
     page = AsyncMock(
         return_value={
             "encodedRequestToken": "more",
