@@ -90,8 +90,9 @@ event includes the selected player's `entity_id` and its existing
 The `alexa_media.update_last_called` action waits for each selected account's
 history refresh to finish. It reads directly even if a push probe is pending,
 and shares the account's API lock and rate-limit cooldown. During an active
-cooldown the action can return without a history read. The action selects the
-newest eligible parent from one history page. Manual refresh and push activity
+cooldown the action can return without a history read. The action uses
+AlexaPy's paginated Last Called lookup and stops at the first result AlexaPy
+considers eligible. Manual refresh and push activity
 submit independent selections. AMP advances Last Called only when the parent
 timestamp is newer than the current selection. Equal timestamps retain the
 current selection, including when a response has been revised. A state change

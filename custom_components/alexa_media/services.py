@@ -643,12 +643,15 @@ class AlexaMediaServices:
             if requested_emails and email not in requested_emails:
                 continue
 
+            if account_dict.get("last_called_unloading"):
+                continue
+            login_obj = account_dict["login_obj"]
             existing_task = account_dict.get("service_update_last_called_task")
             if existing_task and not existing_task.done():
-                tasks.append(existing_task)
-                continue
-
-            login_obj = account_dict["login_obj"]
+                if account_dict.get("service_update_last_called_login") is login_obj:
+                    tasks.append(existing_task)
+                    continue
+                existing_task.cancel()
 
             async def _run_update_last_called(email: str, login_obj) -> None:
                 try:
@@ -679,6 +682,7 @@ class AlexaMediaServices:
                         is asyncio.current_task()
                     ):
                         account.pop("service_update_last_called_task", None)
+                        account.pop("service_update_last_called_login", None)
 
             # Store task handle for proper cleanup on unload
             task = self.hass.async_create_task(
@@ -687,6 +691,7 @@ class AlexaMediaServices:
             )
             if not task.done():
                 account_dict["service_update_last_called_task"] = task
+                account_dict["service_update_last_called_login"] = login_obj
             tasks.append(task)
 
         if tasks:

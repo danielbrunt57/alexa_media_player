@@ -2423,6 +2423,7 @@ async def async_unload_entry(hass, entry) -> bool:
     if activity := account.pop("activity_worker", None):
         activity.stop()
         account["activity_task"] = activity.task
+    account.pop("service_update_last_called_login", None)
     for task_key in (
         "activity_task",
         "last_called_probe_task",

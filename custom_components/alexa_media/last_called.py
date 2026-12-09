@@ -8,8 +8,8 @@ from alexapy.errors import AlexapyTooManyRequestsError
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.dispatcher import async_dispatcher_send
 
-from .activity import history_request, parent_timestamp, timestamp_ms
-from .const import DOMAIN, LAST_CALLED_ITEMS
+from .activity import history_request, timestamp_ms
+from .const import DOMAIN
 from .helpers import get_account_or_none, is_http2_enabled, last_called_player
 from .notify import async_refresh_notify_targets
 
@@ -37,7 +37,7 @@ def eligible_activity(record):
     ):
         return None
 
-    timestamp = parent_timestamp(record)
+    timestamp = timestamp_ms(record.get("creationTimestamp"))
     if timestamp <= 0:
         return None
     return {
@@ -153,24 +153,12 @@ async def refresh_last_called(hass, login_obj, email, last_called=None):
             async with history_request(hass, account, login_obj) as allowed:
                 if not allowed:
                     return
-                records = await AlexaAPI.get_customer_history_records(
-                    login_obj, max_record_size=LAST_CALLED_ITEMS
-                )
+                last_called = await AlexaAPI.get_last_device_serial(login_obj)
         except (AlexapyTooManyRequestsError, AlexapyConnectionError, AlexapyLoginError):
             _LOGGER.debug(
                 "%s: Historical Last Called refresh failed", hide_email(email)
             )
             return
-
-        last_called = max(
-            (
-                activity
-                for record in records or ()
-                if (activity := eligible_activity(record)) is not None
-            ),
-            key=lambda activity: activity["timestamp"],
-            default=None,
-        )
 
     if not isinstance(last_called, dict) or not valid_summary(
         last_called.get("summary")

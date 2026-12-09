@@ -61,11 +61,8 @@ def runtime(monkeypatch):
     history = AsyncMock(return_value=[])
     direct = AsyncMock(return_value=[])
 
-    async def read_history(*args, **kwargs):
-        reader = history if "start_time" in kwargs else direct
-        return await reader(*args, **kwargs)
-
-    monkeypatch.setattr(activity.AlexaAPI, "get_customer_history_records", read_history)
+    monkeypatch.setattr(activity.AlexaAPI, "get_customer_history_records", history)
+    monkeypatch.setattr(activity.AlexaAPI, "get_last_device_serial", direct)
     monkeypatch.setattr(activity, "LAST_CALLED_DEBOUNCE_S", 0)
     monkeypatch.setattr(activity, "LAST_CALLED_RETRY_DELAY_S", 0)
 
@@ -388,6 +385,40 @@ async def test_hint_during_read_matches_current_page(runtime):
     assert [item["serial"] for item in voice(runtime)] == [ECHO, SONOS]
 
 
+async def test_request_during_a_long_probe_is_published_by_the_next_read(runtime):
+    """Replay t-d-d's Sonos, overhearing Echo, and third-device sequence."""
+    overhearing = "OVERHEARING"
+    sonos = record(SONOS, NOW + 2_000, "sonos request")
+    echo = record(ECHO, NOW + 6_000, "echo request")
+    del sonos["recordKey"]
+    echo["recordKey"] = "opaque"
+    reads = 0
+    published_at = {}
+
+    async def history(*args, **kwargs):
+        nonlocal reads
+        reads += 1
+        if reads == 1:
+            queue(runtime.worker, ECHO, NOW + 5_000)
+            return [sonos]
+        return [echo, sonos]
+
+    runtime.history.side_effect = history
+    publish = runtime.worker.publish
+
+    async def recording_publish(matched):
+        for item in matched:
+            published_at[item["description"]["summary"]] = reads
+        await publish(matched)
+
+    runtime.worker.publish = recording_publish
+    queue(runtime.worker, SONOS, NOW)
+    queue(runtime.worker, overhearing, NOW + 300)
+    await runtime.worker.task
+    assert published_at == {"sonos request": 1, "echo request": 2}
+    assert [item["serial"] for item in voice(runtime)] == [SONOS, ECHO]
+
+
 async def test_read_completion_owns_one_retry_deadline(runtime, monkeypatch):
     worker = runtime.worker
     clock = activity.time
@@ -471,17 +502,15 @@ async def test_match_resets_the_shared_miss_counter(runtime):
 async def test_direct_history_leaves_pending_hint_untouched(runtime):
     """Direct history selects the newest eligible parent without consuming hints."""
     worker = runtime.worker
-    newest = record(SONOS, NOW + 20, "latest")
-    newest["creationTimestamp"] = NOW - 5
-    runtime.direct.return_value = [
-        record(ECHO, NOW + 100, "timeout", "ASR_TIMEOUT"),
-        record(ECHO, NOW, "polled"),
-        newest,
-    ]
+    runtime.direct.return_value = {
+        "serialNumber": SONOS,
+        "timestamp": NOW + 20,
+        "summary": "latest",
+    }
     queue(worker, SONOS, NOW)
     await refresh_last_called(runtime.hass, runtime.login, EMAIL)
 
-    runtime.direct.assert_awaited_once_with(runtime.login, max_record_size=10)
+    runtime.direct.assert_awaited_once_with(runtime.login)
     runtime.history.assert_not_awaited()
     assert worker.pending == [activity.ActivityHint(SONOS, CUSTOMER, NOW)]
     assert not worker.watermarks
@@ -498,12 +527,16 @@ async def test_direct_history_leaves_pending_hint_untouched(runtime):
 
 
 async def test_manual_and_push_selections_preserve_newest_parent(runtime):
-    initial = record(ECHO, NOW, "first", response="original response")
-    revised = {**initial, "alexaResponse": "revised response"}
+    initial = {
+        "serialNumber": ECHO,
+        "timestamp": NOW,
+        "summary": "first",
+        "response": "original response",
+    }
     runtime.direct.side_effect = [
-        [initial],
-        [revised],
-        [record("THIRD", NOW - 1, "older")],
+        initial,
+        {**initial, "response": "revised response"},
+        {"serialNumber": "THIRD", "timestamp": NOW - 1, "summary": "older"},
     ]
     runtime.history.side_effect = [
         [record(SONOS, NOW + 1, "second")],
@@ -555,7 +588,6 @@ async def test_response_revision_does_not_reopen_matched_parent(runtime):
     original = record(ECHO, NOW, "time", response="The time is 2:14 AM")
     revised = {
         **original,
-        "creationTimestamp": NOW + 1000,
         "alexaResponse": "The current time is 2:14 AM",
     }
     runtime.history.side_effect = [[original], [revised], [revised], [revised]]

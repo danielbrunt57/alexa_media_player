@@ -270,7 +270,8 @@ async def test_update_last_called_service_uses_registered_callback():
 
 
 @pytest.mark.asyncio
-async def test_cancelled_last_called_task_preserves_replacement():
+@pytest.mark.parametrize("replace_runtime", [False, True])
+async def test_cancelled_last_called_task_preserves_replacement(replace_runtime):
     """A cancelled request cannot hide the task that unload still needs to cancel."""
     started = asyncio.Event()
     release = asyncio.Event()
@@ -297,15 +298,19 @@ async def test_cancelled_last_called_task_preserves_replacement():
     old = acct["service_update_last_called_task"]
     # Queue the new caller before cancellation lets the old worker clean up.
     new_call = asyncio.create_task(services.last_call_handler(call))
-    acct = install_account(hass, EMAIL, account())
-    old.cancel()
+    if replace_runtime:
+        acct = install_account(hass, EMAIL, account())
+        old.cancel()
+    else:
+        acct["login_obj"] = account()["login_obj"]
     try:
-        await old_call
+        await asyncio.wait_for(old_call, 2)
         assert acct["service_update_last_called_task"] is not old
     finally:
         release.set()
         await new_call
     assert "service_update_last_called_task" not in acct
+    assert "service_update_last_called_login" not in acct
 
 
 @pytest.mark.asyncio
@@ -391,17 +396,6 @@ async def test_last_called_waits_for_all_accounts_and_shares_running_refresh(
     )
 
 
-def history_records(payload):
-    """Represent a direct Last Called result as a normalized history page."""
-    return [
-        {
-            "deviceSerialNumber": payload["serialNumber"],
-            "creationTimestamp": payload["timestamp"],
-            "description": {"summary": payload["summary"]},
-        }
-    ]
-
-
 @pytest.mark.asyncio
 async def test_direct_last_called_reads_unchanged_payload():
     """Direct refresh reads history independently and skips a duplicate transition."""
@@ -420,13 +414,13 @@ async def test_direct_last_called_reads_unchanged_payload():
     login.session.closed = False
     account = install_account(hass, EMAIL, {**account, "login_obj": login})
 
-    async def read_history(login_obj, *, max_record_size):
+    async def read_history(login_obj):
         assert lock.locked()
-        return history_records(payload)
+        return payload
 
     with (
         patch(
-            "custom_components.alexa_media.AlexaAPI.get_customer_history_records",
+            "custom_components.alexa_media.AlexaAPI.get_last_device_serial",
             new=AsyncMock(side_effect=read_history),
         ) as read,
         patch(
@@ -434,7 +428,7 @@ async def test_direct_last_called_reads_unchanged_payload():
         ) as dispatch,
     ):
         await refresh_last_called(hass, login, EMAIL)
-        read.assert_awaited_once_with(login, max_record_size=10)
+        read.assert_awaited_once_with(login)
         dispatch.assert_not_called()
 
         read.reset_mock(side_effect=True)
@@ -451,7 +445,7 @@ async def test_direct_last_called_reads_unchanged_payload():
         account["activity_backoff_until"] = 0.0
         read.side_effect = AlexapyTooManyRequestsError
         await refresh_last_called(hass, login, EMAIL)
-        read.assert_awaited_once_with(login, max_record_size=10)
+        read.assert_awaited_once_with(login)
         dispatch.assert_not_called()
         assert account["last_called"] == payload
 
@@ -511,12 +505,12 @@ async def test_forced_service_shares_429_backoff_until_deadline(
             side_effect=[40.0, 2.0],
         ) as jitter,
         patch(
-            "custom_components.alexa_media.AlexaAPI.get_customer_history_records",
+            "custom_components.alexa_media.AlexaAPI.get_last_device_serial",
             new=AsyncMock(
                 side_effect=[
                     AlexapyTooManyRequestsError,
-                    history_records(payload),
-                    history_records(payload),
+                    payload,
+                    payload,
                 ]
             ),
         ) as read,
@@ -536,7 +530,7 @@ async def test_forced_service_shares_429_backoff_until_deadline(
 
         clock.monotonic.return_value = deadline - 0.001
         await services.last_call_handler(call)
-        read.assert_awaited_once_with(account["login_obj"], max_record_size=10)
+        read.assert_awaited_once_with(account["login_obj"])
         await services.last_call_handler(MagicMock(data={"email": [other_email]}))
         assert read.await_count == 2
         assert read.await_args.args == (accounts[other_email]["login_obj"],)
@@ -546,7 +540,7 @@ async def test_forced_service_shares_429_backoff_until_deadline(
         await services.last_call_handler(call)
         assert read.await_count == 3
         assert read.await_args.args == (account["login_obj"],)
-        assert account["last_called"] == {**payload, "response": None}
+        assert account["last_called"] == payload
         assert dispatch.call_count == 2
 
 
@@ -575,8 +569,8 @@ async def test_direct_last_called_keeps_newer_parent():
     }
     with (
         patch(
-            "custom_components.alexa_media.AlexaAPI.get_customer_history_records",
-            new=AsyncMock(return_value=history_records(stale)),
+            "custom_components.alexa_media.AlexaAPI.get_last_device_serial",
+            new=AsyncMock(return_value=stale),
         ) as read,
         patch(
             "custom_components.alexa_media.last_called.async_dispatcher_send"
@@ -584,7 +578,7 @@ async def test_direct_last_called_keeps_newer_parent():
     ):
         await refresh_last_called(hass, login, EMAIL)
 
-    read.assert_awaited_once_with(login, max_record_size=10)
+    read.assert_awaited_once_with(login)
     assert account["last_called"] == payload
     assert account["activity_floor"] == cutoff
     dispatch.assert_not_called()
