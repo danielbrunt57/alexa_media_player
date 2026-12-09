@@ -43,7 +43,7 @@ jobs:
           import sys
 
           manifest = json.loads(Path("custom_components/alexa_media/manifest.json").read_text())
-          requirement = next(req for req in manifest["requirements"] if req.startswith("alexapy @ "))
+          requirement = next(req for req in manifest["requirements"] if req.startswith("alexapy@"))
           wheel = Path(requirement.split("file://", 1)[1])
           assert sha256(wheel.read_bytes()).hexdigest() == "3b5c0464d63c843f23d78beffa3b7091c47dcc23a2c84d46083e7541f1c68714"
           subprocess.run([sys.executable, "-m", "pip", "install", "--no-deps", requirement], check=True)
