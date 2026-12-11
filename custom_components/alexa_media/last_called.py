@@ -169,10 +169,10 @@ async def refresh_last_called(hass, login_obj, email, last_called=None):
     )
 
 
-async def publish_activity(hass, account, login, records, update_dnd_state):
-    """Filter acquired records and publish only eligible HA voice commands."""
+async def publish_activity(hass, account, login, records, update_dnd_state) -> bool:
+    """Publish eligible HA voice commands and report whether any were eligible."""
     if account.get("last_called_unloading") or account.get("login_obj") is not login:
-        return None
+        return False
     found = []
     seen = set()
     for record in records:
@@ -183,7 +183,7 @@ async def publish_activity(hass, account, login, records, update_dnd_state):
             seen.add(key)
             found.append(activity)
     if not found:
-        return None
+        return False
     found.sort(key=lambda voice: voice["timestamp"])
     players = tuple(
         player
@@ -203,3 +203,4 @@ async def publish_activity(hass, account, login, records, update_dnd_state):
     )
     if any(is_dnd_voice_toggle(voice) for voice in found):
         await update_dnd_state(login)
+    return True

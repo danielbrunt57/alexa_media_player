@@ -103,7 +103,7 @@ without replaying that event.
 AMP uses the alexa-remote2 8.1.1 activity queue. A first or unchanged volume
 or EQ push qualifies, as does a push received less than two seconds after the
 other type on the same device. Hints use local receipt time. A distinct hint
-restarts the four-second debounce. The same device/profile hint is coalesced
+restarts the debounce using the interval captured at the start of the cycle. The same device/profile hint is coalesced
 while that timer is armed.
 
 AMP reads one shared history page per probe, starting 60 seconds before the
@@ -111,9 +111,16 @@ oldest hint. It matches the live queue, including hints received during a read,
 by device serial and customer ID. A record must be at most ten seconds older
 than the hint and newer than the device watermark, which initially starts 30
 seconds before the page is processed. A non-wake match advances the watermark
-and retires its hint. An unresolved queue retries four seconds after the page
-completes. The shared miss counter resets on a match and clears the queue on
+and retires its hint. An unresolved queue uses the same captured interval between reads. The shared miss counter resets on a match and clears the queue on
 the third ordinary miss or sixth wake-only miss.
+
+The Richmond validation build starts at 3.00 seconds. Five clean first-read
+successes reduce the interval by 0.25 seconds. Clean second- and third-read
+successes increase it by 0.25 and 0.50 seconds, respectively. The interval
+stays between 1.00 and 5.00 seconds. Misses, transport trouble, lock contention
+with direct history, and cycles joined by another device/profile do not change
+the learner. The Activity Acquisition Interval account diagnostic reports
+its current value and last adjustment. A Core restart resets learning.
 
 AlexaPy 1.40.1 supplies the RVH customer ID and masks both customer identifiers
 in debug payloads. A missing customer ID cannot match a push hint. The HA

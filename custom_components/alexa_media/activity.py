@@ -17,11 +17,9 @@ from .const import (
     LAST_CALLED_429_BACKOFF_MAX_S,
     LAST_CALLED_COALESCE_WINDOW_MS,
     LAST_CALLED_CONN_BACKOFF_S,
-    LAST_CALLED_DEBOUNCE_S,
     LAST_CALLED_ITEMS,
     LAST_CALLED_LOGIN_BACKOFF_S,
     LAST_CALLED_LOOKBACK_MS,
-    LAST_CALLED_RETRY_DELAY_S,
     LAST_CALLED_RETRY_LIMIT,
     LAST_CALLED_WAKE_ONLY_RETRY_LIMIT,
 )
@@ -145,6 +143,46 @@ async def history_request(hass, account, login) -> AsyncIterator[bool]:
                 account.pop("activity_429_backoff", None)
 
 
+ACTIVITY_INITIAL_INTERVAL = 3.0
+_ACTIVITY_MIN_INTERVAL = 1.0
+_ACTIVITY_MAX_INTERVAL = 5.0
+_ACTIVITY_STEP = 0.25
+
+
+@dataclass
+class ActivityTiming:
+    """In-memory timing learned from unambiguous successful SA cycles."""
+
+    interval: float
+    first_probe_successes: int = 0
+    previous_interval: float | None = None
+    last_adjustment_reason: str | None = None
+
+    def record_success(self, attempt: int) -> bool:
+        """Record a confirmed success, returning whether the interval changed."""
+        if attempt == 1:
+            self.first_probe_successes += 1
+            if self.first_probe_successes < 5:
+                return False
+            interval = max(_ACTIVITY_MIN_INTERVAL, self.interval - _ACTIVITY_STEP)
+            reason = "five consecutive first-probe successes"
+        elif attempt in (2, 3):
+            self.first_probe_successes = 0
+            interval = min(
+                _ACTIVITY_MAX_INTERVAL, self.interval + (attempt - 1) * _ACTIVITY_STEP
+            )
+            reason = "second-probe success" if attempt == 2 else "third-probe success"
+        else:
+            return False
+        if interval == self.interval:
+            return False
+        self.first_probe_successes = 0
+        self.previous_interval = self.interval
+        self.interval = interval
+        self.last_adjustment_reason = reason
+        return True
+
+
 @dataclass(frozen=True)
 class ActivityHint:
     """A simulated activity for the device and profile that sent the push."""
@@ -169,6 +207,12 @@ class ActivityWorker:
         self.task: asyncio.Task | None = None
         self.deadline: float | None = None
         self.misses = 0
+        self.timing = account.setdefault(
+            "activity_timing", ActivityTiming(ACTIVITY_INITIAL_INTERVAL)
+        )
+        self.cycle_interval = self.timing.interval
+        self.cycle_key: tuple[str, str] | None = None
+        self.cycle_clean = False
         self.volumes: dict[str, tuple[tuple, int]] = {}
         self.equalizers: dict[str, tuple[tuple, int]] = {}
         _LOGGER.debug("%s: Created account activity worker", self.email)
@@ -253,8 +297,13 @@ class ActivityWorker:
         if start_worker:
             self.pending.clear()
             self.misses = 0
+            self.cycle_interval = self.timing.interval
+            self.cycle_key = (serial, customer)
+            self.cycle_clean = True
+        elif (serial, customer) != self.cycle_key:
+            self.cycle_clean = False
         self.pending.append(ActivityHint(serial, customer, int(time.time() * 1000)))
-        self.deadline = time.monotonic() + LAST_CALLED_DEBOUNCE_S
+        self.deadline = time.monotonic() + self.cycle_interval
         if start_worker:
             self.task = self.hass.async_create_background_task(
                 self.run(), f"alexa_media.activity.{self.email}"
@@ -314,6 +363,7 @@ class ActivityWorker:
                 else LAST_CALLED_RETRY_LIMIT
             )
             if self.misses > limit:
+                self.cycle_clean = False
                 self.pending.clear()
                 self.misses = 0
         _LOGGER.debug(
@@ -328,6 +378,8 @@ class ActivityWorker:
 
     async def run(self) -> None:
         """Own the debounce and retries in one cancellable account task."""
+        attempts = 0
+        first_success = None
         try:
             while self.pending:
                 deadline = self.deadline
@@ -338,6 +390,7 @@ class ActivityWorker:
                         continue
                 self.deadline = None
                 records = await self.read_page()
+                attempts += 1
                 if (
                     records is None
                     or self.stopped
@@ -349,12 +402,23 @@ class ActivityWorker:
                 # A completed read owns the next retry, including when a push
                 # proposed a deadline while the request was in flight.
                 self.deadline = (
-                    time.monotonic() + LAST_CALLED_RETRY_DELAY_S
-                    if self.pending
-                    else None
+                    time.monotonic() + self.cycle_interval if self.pending else None
                 )
-                if matched:
-                    await self.publish(matched)
+                if matched and await self.publish(matched) and first_success is None:
+                    first_success = attempts
+            if self.cycle_clean and first_success in (1, 2, 3):
+                if self.timing.record_success(first_success):
+                    _LOGGER.info(
+                        "%s: Activity acquisition interval %.2f -> %.2f s (%s)",
+                        self.email,
+                        self.timing.previous_interval,
+                        self.timing.interval,
+                        self.timing.last_adjustment_reason,
+                    )
+                for listener in tuple(
+                    self.account.get("activity_timing_listeners", ())
+                ):
+                    listener()
         except Exception as error:
             _LOGGER.debug(
                 "%s: Activity worker stopped (%s)", self.email, type(error).__name__
@@ -369,7 +433,11 @@ class ActivityWorker:
         while True:
             delay = self.account.get("activity_backoff_until", 0) - time.monotonic()
             if delay > 0:
+                self.cycle_clean = False
                 await asyncio.sleep(delay)
+            lock = self.account.get("last_called_api_lock")
+            if lock is not None and lock.locked():
+                self.cycle_clean = False
             try:
                 async with history_request(
                     self.hass, self.account, self.login
@@ -389,13 +457,18 @@ class ActivityWorker:
                             start,
                             len(records) if isinstance(records, list) else 0,
                         )
-                        return records if isinstance(records, list) else []
+                        if isinstance(records, list):
+                            return records
+                        self.cycle_clean = False
+                        return []
+                    self.cycle_clean = False
                     if (
                         self.account.get("activity_backoff_until", 0)
                         <= time.monotonic()
                     ):
                         return None
             except (AlexapyTooManyRequestsError, AlexapyConnectionError):
+                self.cycle_clean = False
                 return []
             except AlexapyLoginError:
                 return None

@@ -249,7 +249,7 @@ async def test_unload_cancels_active_history_request(hass, account, monkeypatch)
         await asyncio.Event().wait()
 
     monkeypatch.setattr(
-        "custom_components.alexa_media.activity.LAST_CALLED_DEBOUNCE_S", 0
+        "custom_components.alexa_media.activity.ACTIVITY_INITIAL_INTERVAL", 0
     )
     monkeypatch.setattr(
         "custom_components.alexa_media.activity.AlexaAPI.get_customer_history_records",

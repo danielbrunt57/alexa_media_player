@@ -133,8 +133,6 @@ LAST_CALLED_LOGIN_BACKOFF_S = 30.0
 LOGIN_MAX_WAIT_S = 600.0
 
 # Tuning constants for the per-account last-called probe worker
-LAST_CALLED_DEBOUNCE_S = 4.0
-LAST_CALLED_RETRY_DELAY_S = 4.0
 LAST_CALLED_RETRY_LIMIT = 2  # Clear on the third ordinary miss.
 LAST_CALLED_WAKE_ONLY_RETRY_LIMIT = 5  # Clear on the sixth wake-only miss.
 LAST_CALLED_LOOKBACK_MS = 60_000

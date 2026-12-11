@@ -2279,7 +2279,9 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
 
     # Initialize the per-account probe worker exactly once here (not per push message).
     async def process_activity(records):
-        await publish_activity(hass, account_data, login_obj, records, update_dnd_state)
+        return await publish_activity(
+            hass, account_data, login_obj, records, update_dnd_state
+        )
 
     activity = ActivityWorker.for_account(
         hass, account_data, login_obj, process_activity

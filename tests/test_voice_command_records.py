@@ -63,8 +63,7 @@ def runtime(monkeypatch):
 
     monkeypatch.setattr(activity.AlexaAPI, "get_customer_history_records", history)
     monkeypatch.setattr(activity.AlexaAPI, "get_last_device_serial", direct)
-    monkeypatch.setattr(activity, "LAST_CALLED_DEBOUNCE_S", 0)
-    monkeypatch.setattr(activity, "LAST_CALLED_RETRY_DELAY_S", 0)
+    monkeypatch.setattr(activity, "ACTIVITY_INITIAL_INTERVAL", 0)
 
     clock = Mock(wraps=time)
     clock.time.return_value = NOW / 1000
@@ -73,7 +72,7 @@ def runtime(monkeypatch):
     update_dnd = AsyncMock()
 
     async def publish(records):
-        await publish_activity(hass, account, login, records, update_dnd)
+        return await publish_activity(hass, account, login, records, update_dnd)
 
     worker = ActivityWorker(hass, account, login, AsyncMock(side_effect=publish))
     return SimpleNamespace(
@@ -106,6 +105,163 @@ def voice(runtime):
         for call in runtime.hass.bus.async_fire.call_args_list
         if call.args[0] == "alexa_media_voice_command"
     ]
+
+
+def test_adaptive_interval_bounds_and_streak():
+    timing = activity.ActivityTiming(3.0)
+    assert [timing.record_success(1) for _ in range(5)] == [False] * 4 + [True]
+    assert (timing.interval, timing.previous_interval) == (2.75, 3.0)
+    assert timing.last_adjustment_reason == "five consecutive first-probe successes"
+    timing.record_success(1)
+    assert timing.record_success(2)
+    assert (timing.interval, timing.first_probe_successes) == (3.0, 0)
+    assert timing.record_success(3)
+    assert timing.interval == 3.5
+    for _ in range(6):
+        timing.record_success(3)
+    assert (timing.interval, timing.previous_interval) == (5.0, 4.5)
+    for _ in range(85):
+        timing.record_success(1)
+    assert (timing.interval, timing.previous_interval) == (1.0, 1.25)
+
+
+@pytest.fixture
+def adaptive_clock(runtime, monkeypatch):
+    runtime.worker.timing.interval = 3.0
+    clock = activity.time
+    clock.monotonic.return_value = 100.0
+    delays = []
+
+    async def sleep(delay):
+        delays.append(delay)
+        clock.monotonic.return_value += delay
+
+    monkeypatch.setattr(
+        activity, "asyncio", SimpleNamespace(sleep=sleep, Lock=asyncio.Lock)
+    )
+    return delays
+
+
+@pytest.mark.parametrize(("attempt", "expected"), [(2, 3.25), (3, 3.5)])
+async def test_adaptive_cycle_snapshots_interval(
+    runtime, adaptive_clock, caplog, attempt, expected
+):
+    worker = runtime.worker
+    worker.timing.first_probe_successes = 3
+    runtime.history.side_effect = [[]] * (attempt - 1) + [[record(ECHO, NOW, "voice")]]
+    with caplog.at_level("INFO"):
+        queue(worker, ECHO, NOW)
+        await worker.task
+    assert adaptive_clock == [3.0] * attempt
+    assert worker.timing.interval == expected
+    assert worker.timing.first_probe_successes == 0
+    assert f"3.00 -> {expected:.2f} s" in caplog.text
+
+    runtime.history.side_effect = None
+    runtime.history.return_value = [record(ECHO, NOW + 1000, "next")]
+    queue(worker, ECHO, NOW + 1000)
+    await worker.task
+    assert adaptive_clock[-1] == expected
+
+
+@pytest.mark.parametrize(
+    "outcome",
+    ["exhausted", "ineligible", "wake", "failure", "limited", "distinct", "ulc"],
+)
+async def test_adaptive_ignores_uncertain_cycles(runtime, adaptive_clock, outcome):
+    worker = runtime.worker
+    timing = worker.timing
+    timing.first_probe_successes = 4
+    voice_record = record(ECHO, NOW, "voice")
+    if outcome == "ineligible":
+        runtime.history.return_value = [record(ECHO, NOW, "timeout", "ASR_TIMEOUT")]
+    elif outcome == "wake":
+        runtime.history.return_value = [record(ECHO, NOW, "wake", "WAKE_WORD_ONLY")]
+    elif outcome == "failure":
+        runtime.history.side_effect = [AlexapyConnectionError, [voice_record]]
+    elif outcome == "limited":
+        runtime.history.side_effect = [AlexapyTooManyRequestsError, [voice_record]]
+    elif outcome == "distinct":
+
+        async def read(*args, **kwargs):
+            queue(worker, SONOS, NOW + 1)
+            return [record(SONOS, NOW + 1, "other"), voice_record]
+
+        runtime.history.side_effect = read
+    elif outcome == "ulc":
+        runtime.direct.return_value = {
+            "serialNumber": ECHO,
+            "timestamp": NOW,
+            "summary": "voice",
+        }
+        await refresh_last_called(runtime.hass, runtime.login, EMAIL)
+        runtime.history.assert_not_awaited()
+
+    if outcome != "ulc":
+        queue(worker, ECHO, NOW)
+        await worker.task
+
+    assert (timing.interval, timing.first_probe_successes) == (3.0, 4)
+    assert timing.last_adjustment_reason is None
+    expected_reads = {
+        "exhausted": 3,
+        "ineligible": 1,
+        "wake": 6,
+        "failure": 2,
+        "limited": 2,
+        "distinct": 1,
+        "ulc": 0,
+    }
+    assert runtime.history.await_count == expected_reads[outcome]
+
+
+async def test_adaptive_ignores_read_waiting_behind_ulc(runtime):
+    worker = runtime.worker
+    worker.timing.first_probe_successes = 4
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def direct(*args):
+        entered.set()
+        await release.wait()
+        return {"serialNumber": ECHO, "timestamp": NOW, "summary": "manual"}
+
+    runtime.direct.side_effect = direct
+    runtime.history.return_value = [record(SONOS, NOW + 1, "voice")]
+    request = asyncio.create_task(
+        refresh_last_called(runtime.hass, runtime.login, EMAIL)
+    )
+    try:
+        await asyncio.wait_for(entered.wait(), 2)
+        queue(worker, SONOS, NOW + 1)
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
+        assert not worker.cycle_clean
+        runtime.history.assert_not_awaited()
+    finally:
+        release.set()
+        await request
+        if worker.task is not None:
+            await worker.task
+
+    assert [event["serial"] for event in voice(runtime)] == [SONOS]
+    assert worker.timing.first_probe_successes == 4
+
+
+async def test_fifth_clean_first_read_changes_next_cycle_and_notifies(
+    runtime, adaptive_clock
+):
+    worker = runtime.worker
+    notify = Mock()
+    runtime.account["activity_timing_listeners"] = {notify}
+    for i in range(6):
+        timestamp = NOW + i * 1000
+        runtime.history.return_value = [record(ECHO, timestamp, "voice")]
+        queue(worker, ECHO, timestamp)
+        await worker.task
+
+    assert adaptive_clock == [3.0] * 5 + [2.75]
+    assert worker.timing.first_probe_successes == 1
+    assert notify.call_count == 6
 
 
 @pytest.mark.parametrize(
@@ -331,7 +487,7 @@ async def test_distinct_hint_restarts_debounce_but_duplicate_does_not(
     worker = runtime.worker
     clock = activity.time
     clock.monotonic.return_value = 100
-    monkeypatch.setattr(activity, "LAST_CALLED_DEBOUNCE_S", 4)
+    worker.timing.interval = 4
     delays = []
 
     async def sleep(delay):
@@ -409,7 +565,7 @@ async def test_request_during_a_long_probe_is_published_by_the_next_read(runtime
     async def recording_publish(matched):
         for item in matched:
             published_at[item["description"]["summary"]] = reads
-        await publish(matched)
+        return await publish(matched)
 
     runtime.worker.publish = recording_publish
     queue(runtime.worker, SONOS, NOW)
@@ -423,8 +579,7 @@ async def test_read_completion_owns_one_retry_deadline(runtime, monkeypatch):
     worker = runtime.worker
     clock = activity.time
     clock.monotonic.return_value = 100
-    monkeypatch.setattr(activity, "LAST_CALLED_RETRY_DELAY_S", 4)
-    monkeypatch.setattr(activity, "LAST_CALLED_DEBOUNCE_S", 4)
+    worker.timing.interval = 4
     delays = []
 
     async def sleep(delay):
@@ -465,7 +620,7 @@ async def test_hint_during_publication_is_read_next(runtime):
         if not entered.is_set():
             entered.set()
             await release.wait()
-        await publish(records)
+        return await publish(records)
 
     worker.publish.side_effect = publish_then_pause
     queue(worker, ECHO, NOW)
